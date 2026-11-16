@@ -1,0 +1,36 @@
+# TimelyRAG-style temporal retrieval benchmark.
+#
+# The fixture is replayed as two dated revisions:
+#
+#   r1 (2023-06-01)  -> archived when r2 replaces it
+#   r2 (2025-06-01)  -> current working tree
+#
+# Half of the queries ask about 2024 and must return the archived r1 symbols;
+# the other half ask about 2026 and must return the current r2 symbols.
+#
+# `temporal` is the TimelyRAG pipeline (semantic + temporal rerank over live
+# and archived chunks). `hybrid` is the baseline that only sees the working
+# tree, so its recall drops on the historical queries.
+#
+#   python -m castorcoder.evals --suite evals/suites/retrieval_temporal.toml --verbose
+
+
+[suite]
+name = "retrieval-temporal"
+fixture_root = "evals/fixtures"
+verifier_root = "evals/verifiers"
+
+[[tasks]]
+id = "repo-retrieval-temporal"
+kind = "retrieval"
+fixture = "temporal_repo"
+queries_file = "queries_temporal.toml"
+gold_level = "symbol"
+k = 5
+modes = ["temporal", "hybrid"]
+revisions = [
+  { dir = "r1", at = "2023-06-01" },
+  { dir = "r2", at = "2025-06-01" },
+]
+min_recall = 0.99
+tags = ["retrieval", "temporal", "history", "as-of"]

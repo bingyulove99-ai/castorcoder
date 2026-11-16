@@ -412,6 +412,9 @@ def main(argv: list[str] | None = None):
                 db_path=config.index_path or None,
                 embedder=embedder,
                 auto_build=config.auto_index,
+                history=config.index_history,
+                history_days=config.history_days,
+                temporal=config.temporal_retrieval,
             )
             if config.index
             else None
@@ -1026,6 +1029,7 @@ def _doctor(config: Config, workspace: Workspace) -> int:
         extra += 1
         if config.background_jobs:
             extra += 1
+    retention = "forever" if config.history_days == 0 else f"{config.history_days}d"
     rows = [
         f"Version: {__version__}",
         f"Python: {sys.version.split()[0]}",
@@ -1037,6 +1041,9 @@ def _doctor(config: Config, workspace: Workspace) -> int:
         f"Skills: {len(catalog.list())}",
         f"Code index: {'enabled' if config.index else 'disabled'} "
         f"({config.embedding_model})",
+        f"Temporal retrieval: {'on' if config.temporal_retrieval else 'off'} "
+        f"(history: {'on' if config.index_history else 'off'}, "
+        f"retention: {retention})",
         f"Memory: {'enabled' if config.memory else 'disabled'}",
         f"Web tools: {'enabled' if config.web_tools else 'disabled'}",
         f"Ask user: {'enabled' if config.ask_user else 'disabled'}",
@@ -1412,15 +1419,34 @@ def _handle_command(command: str, agent: Agent, config: Config, trace_path: Path
             stats = agent.code_index.update(force="--force" in command)
             console.print(f"[green]Index updated:[/green] {stats.as_dict()}")
     elif command.startswith("/search "):
-        query = command[8:].strip()
+        query, as_of = _split_search_arguments(command[8:])
         if agent.code_index is None:
             console.print("[yellow]Code index is disabled (--no-index).[/yellow]")
         elif not query:
-            console.print(Text("Usage: /search <query>", style="yellow"))
+            console.print(
+                Text("Usage: /search <query> [--as-of <date>]", style="yellow")
+            )
         else:
             from .index.retriever import render_hits
+            from .index.temporal import describe_context, resolve_context
 
-            console.print(Text(render_hits(agent.code_index.search(query, k=8))))
+            try:
+                context = resolve_context(query, as_of=as_of)
+                hits = agent.code_index.search(query, k=8, as_of=as_of)
+            except ValueError as exc:
+                console.print(Text(f"Invalid --as-of value: {exc}", style="yellow"))
+            else:
+                if context.explicit:
+                    console.print(Text(f"[temporal] {describe_context(context)}", style="dim"))
+                if as_of and not any(hit.chunk.historical for hit in hits):
+                    console.print(
+                        Text(
+                            "No archived revision matched; history may be disabled or "
+                            "pruned. See index_history / history_days.",
+                            style="dim",
+                        )
+                    )
+                console.print(Text(render_hits(hits)))
     elif command == "/memory" or command.startswith("/memory "):
         _handle_memory(command, agent)
     elif command == "/tools":
@@ -2009,6 +2035,28 @@ def _command_autonomy(command: str, agent: Agent, config: Config) -> None:
     console.print("[dim]Usage: /autonomy [off|observe|auto][/dim]")
 
 
+def _split_search_arguments(argument: str) -> tuple[str, str | None]:
+    """Separate ``/search`` text from an optional ``--as-of`` value."""
+
+    tokens = argument.split()
+    query: list[str] = []
+    as_of: str | None = None
+    position = 0
+    while position < len(tokens):
+        token = tokens[position]
+        if token in {"--as-of", "--at", "--asof"} and position + 1 < len(tokens):
+            as_of = tokens[position + 1]
+            position += 2
+            continue
+        if token.startswith(("--as-of=", "--at=", "--asof=")):
+            as_of = token.split("=", 1)[1]
+            position += 1
+            continue
+        query.append(token)
+        position += 1
+    return " ".join(query).strip(), as_of
+
+
 def _command_tree(agent: Agent) -> None:
     """Show every turn and branch in the current session."""
 
@@ -2329,7 +2377,7 @@ _HELP_ROWS = (
     ("/diff", "Files changed this session"),
     ("/undo", "Restore files changed this session"),
     ("/index", "Build or update the code index (--force rebuilds)"),
-    ("/search <q>", "Hybrid code search over the index"),
+    ("/search <q> [--as-of date]", "Hybrid search; as-of includes archived revisions"),
     ("/memory ...", "list | search | stats | forget | gc long-term memory"),
     ("/save [name]", "Atomically save the session (optional custom ID)"),
     ("/sessions", "List saved sessions (--all for every workspace)"),

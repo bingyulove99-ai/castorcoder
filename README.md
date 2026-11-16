@@ -14,8 +14,8 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-340%20passed-brightgreen.svg)](#验证与实测)
-[![Coverage](https://img.shields.io/badge/coverage-81%25-brightgreen.svg)](#验证与实测)
+[![Tests](https://img.shields.io/badge/tests-370%20passed-brightgreen.svg)](#验证与实测)
+[![Coverage](https://img.shields.io/badge/coverage-82%25-brightgreen.svg)](#验证与实测)
 [![Version](https://img.shields.io/badge/version-1.3.0-informational.svg)](CHANGELOG.md)
 
 [更新日志](CHANGELOG.md) · [评测数据集](evals/datasets/README.md)
@@ -104,6 +104,7 @@ CastorCoder 是一个运行在终端里的 AI 编程 Agent。它保留 Claude Co
 ### 检索与记忆
 
 - **代码索引**：Python 用 AST 分块，Markdown 按标题分块，其他文本滑动窗口；SQLite FTS5 + 向量检索，RRF 融合排序，支持增量更新。
+- **时间感知检索（TimelyRAG）**：查询里出现“as of 2024-03-01 / 上周 / before 2023-06”等时间线索时，在语义排序之上叠加有效区间距离，并可从归档版本中取回当时有效的代码；没有时间线索的查询排序完全不变。
 - **精确引用**：`search_code` 返回 `path:line` 与符号名，而不是整文件倾倒。
 - **可切换嵌入器**：默认离线哈希向量，也支持 `openai:text-embedding-3-small` 等语义向量。
 - **长期记忆**：按工作区隔离，支持 episode/decision/convention/preference/error/fact 六类记忆、内容去重、置信度、TTL、遗忘、替代关系与来源溯源。
@@ -150,8 +151,8 @@ CastorCoder 是一个运行在终端里的 AI 编程 Agent。它保留 Claude Co
 
 - **分层配置**：默认值 < 全局 TOML < 项目 TOML < 环境变量 < 命令行参数。
 - **完整 CLI**：doctor、单次任务、交互模式、会话恢复、Dashboard、门禁、Graph 子命令。
-- **自动化验证**：340 项测试、81% 分支覆盖率；CI 覆盖 3 个操作系统 × 4 个 Python 版本。
-- **本地评测**：脚本化轨迹、35 条查询的检索消融与 k 扫描、记忆召回、真实模型任务，以及固定校验和的 HumanEval / MBPP 适配器。
+- **自动化验证**：370 项测试、82% 分支覆盖率；CI 覆盖 3 个操作系统 × 4 个 Python 版本。
+- **本地评测**：脚本化轨迹、35 条查询的检索消融与 k 扫描、时间检索基准（TimelyRAG vs 仅工作树）、记忆召回、真实模型任务，以及固定校验和的 HumanEval / MBPP 适配器。
 
 ---
 
@@ -339,6 +340,8 @@ castorcoder --rebuild-index -p "定位工作区路径校验的实现位置"
 /index                 # 增量更新索引
 /index --force         # 全量重建
 /search 权限校验逻辑     # 混合检索，返回 path:line
+/search 重试策略 --as-of 2024-03-01
+                       # 取回该日期有效的版本（含归档修订）
 ```
 
 ### 长期记忆
@@ -477,6 +480,7 @@ castorcoder [选项] [子命令]
 ```bash
 castorcoder-eval --suite evals/suites/offline.toml --verbose
 castorcoder-eval --suite evals/suites/retrieval_repo.toml --verbose
+castorcoder-eval --suite evals/suites/retrieval_temporal.toml --verbose
 ```
 
 ### 退出码
@@ -513,7 +517,7 @@ castorcoder-eval --suite evals/suites/retrieval_repo.toml --verbose
 | `/diff` | 当前 Agent 实例改动的文件 |
 | `/undo` | 恢复本次会话修改过的文件 |
 | `/index [--force]` | 构建或更新代码索引，`--force` 全量重建 |
-| `/search <query>` | 对代码库做混合检索 |
+| `/search <query> [--as-of date]` | 混合检索；`--as-of` 取回该日期有效的版本，含归档修订 |
 | `/memory list / search / stats / forget / gc` | 长期记忆管理 |
 | `/save [name]` | 原子保存会话，可指定自定义 ID |
 | `/sessions [--all]` | 列出本工作区会话，`--all` 查看所有工作区 |
@@ -684,6 +688,9 @@ risk = "read"
 | `auto_index` | `CASTORCODER_AUTO_INDEX` | `true` | 检索时自动建索引 |
 | `embedding_model` | `CASTORCODER_EMBEDDING_MODEL` | `hash` | 嵌入后端 |
 | `index_path` | `CASTORCODER_INDEX_PATH` | 工作区内 | 索引数据库路径 |
+| `temporal_retrieval` | `CASTORCODER_TEMPORAL_RETRIEVAL` | `true` | 启用 TimelyRAG 时间重排 |
+| `index_history` | `CASTORCODER_INDEX_HISTORY` | `true` | 归档被替换的 chunk 修订 |
+| `history_days` | `CASTORCODER_HISTORY_DAYS` | `0` | 归档保留天数；`0` 永久保留 |
 | `memory` | `CASTORCODER_MEMORY` | `true` | 启用长期记忆 |
 | `auto_remember` | `CASTORCODER_AUTO_REMEMBER` | `true` | 运行后自动沉淀 |
 | `memory_gate` | 无 | `false` | 启用记忆门控 |
@@ -797,6 +804,37 @@ MCP 工具默认 `parallel_safe=False`，风险等级由配置决定。客户端
 - 文件按内容哈希增量更新，未变化文件跳过，删除文件同步清理。
 - 词法检索使用 SQLite FTS5/BM25，向量检索使用配置的嵌入器，`rrf_fuse` 融合两路排名，无需分数校准。
 - 默认 `HashingEmbedder` 确定性、离线、零额外依赖；`openai:<model>` 可切换为语义向量。
+
+### 时间感知检索（TimelyRAG）
+
+代码库是持续被修订的“重叠演化文档”：同一个函数在 2023 年和 2025 年可能叫同一个名字、却有不同的行为，仅靠语义相似度无法区分。检索因此分成两阶段（思路参考 [TimelyRAG](https://arxiv.org/abs/2609.11572)，Nam et al., Findings of EMNLP 2026）：
+
+1. BM25 + 向量召回候选池（与原来完全一致）；
+2. 若查询带有时间线索，再用时间兼容性重排：
+
+```text
+score = (1 - α) · semantic + α · temporal
+```
+
+- 每个 chunk 带有有效区间 `[valid_from, valid_to)`：`valid_from` 取文件 mtime，`valid_to` 是被新修订替换的时刻。
+- `temporal` 在区间内为 1，离开区间后按查询粒度指数衰减：`as of 2024-03-01` 是日粒度，差一年几乎归零；只写 `2024` 是年粒度，同样差距宽容得多。
+- `α` 由查询自适应：无时间线索时严格为 0（旧排序不受影响），有明确日期时约为 0.23～0.45，日期越精细权重越高。
+- 查询时间早于内容出现时间的候选会被直接排除，对应论文中的插入时间因果约束。
+- 文件被修改时，旧 chunk 会归档到 `chunk_versions`，因此历史查询能真正取回旧实现，而不只是给当前实现重新打分。
+
+时间线索可以写在查询里，也可以显式传入：
+
+```text
+/search 最大重试次数 --as-of 2024-03-01
+/search 上周的权限校验
+/search 2023 年的默认超时配置
+```
+
+`search_code` 工具新增可选参数 `as_of`，模型在回答“这个策略以前是什么样”时会自动带上。归档结果在输出里标记 `historical=2023-06-01..2025-06-01`，避免和当前工作树混淆。
+
+> `valid_from` 使用文件 mtime；从 Git 克隆出的工作树 mtime 是检出时间。如需更精确的历史，请在检出后保留原始时间戳，或在运行评测时显式指定修订时间（`revisions[].at`）。
+
+`index_history = false` 关闭归档；`history_days` 可限制保留天数（默认 `0`，永久保留）。
 
 `search_code` 是只读、可并发工具，返回引用而不是整文件内容：
 
@@ -1081,7 +1119,7 @@ flowchart LR
 | `session.py` | 原子会话保存、加载与旧格式迁移 |
 | `harness/` | SuperAgent 工单板、书面规则与 mandate、范围执行、worktree 派工、后台任务、outbox、审计账本、健康检查与恢复协议 |
 | `memory/` | 记忆存储、检索、写入、门控与 Markdown 镜像 |
-| `index/` | 分块、嵌入、SQLite FTS5/向量存储、RRF 检索 |
+| `index/` | 分块、嵌入、SQLite FTS5/向量存储、RRF 检索、修订归档与 TimelyRAG 时间重排 |
 | `graph/` | 波次图引擎与内置工作流 |
 | `autorun.py` | 测试入口发现、执行与 MANIFEST 生成 |
 | `evals/` | 评测运行器、指标、轮次审计与发布门禁 |
@@ -1102,10 +1140,11 @@ flowchart LR
 
 | 检查项 | 结果 |
 |---|---|
-| 自动化测试 | **340 passed** |
-| 分支覆盖率 | **81%**（CI 门槛 80%） |
+| 自动化测试 | **370 passed** |
+| 分支覆盖率 | **82%**（CI 门槛 80%） |
 | 静态检查 | `ruff check` 通过 |
 | 编译检查 | `compileall` 通过 |
+| 时间检索基准 | 两版本文档上 Recall@5：TimelyRAG **100%**、仅工作树基线 **50%** |
 | CI 矩阵 | Ubuntu / macOS / Windows × Python 3.10–3.13 |
 
 ### v1.3.0 实测（2026-11-11）
@@ -1303,6 +1342,7 @@ castorcoder --max-cost 1.0 -p "…"
 - **哈希向量不是语义模型**：默认嵌入器是离线词法基线，语义检索请配置 `openai:<model>`。
 - **MCP 覆盖常见工作流**：支持 stdio 下的初始化、工具发现与调用，不包含全部可选协议能力。
 - **检索评测规模有限**：样例仓库用于验证机制，不等同于大规模代码库基准。
+- **时间检索以 mtime 为准**：`valid_from` 来自文件修改时间，不是 Git 提交历史；新克隆的工作树会把 mtime 重置为检出时间。已归档修订保留的是索引进程实际见过的内容，不覆盖索引建立之前的版本；`history_days=0` 默认永久保留，磁盘敏感时可设置保留天数。
 - **Graph 工作流是确定性的工程编排**：它不会替代模型自身的推理能力。
 - **驾驶舱面向本机调试**：默认只绑定 `127.0.0.1`，没有内置身份认证，不应直接暴露到公网。
 - **SuperAgent 不是第二套沙箱**：`scope` 现在会在工具执行器处拦截写文件、Shell、后台任务与派工，`read`/`edit` 有实际边界；但它仍不是操作系统级隔离，`permission_mode`、工作区路径检查与工具执行器才是硬边界。

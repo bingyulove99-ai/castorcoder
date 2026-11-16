@@ -134,6 +134,11 @@ class Config:
     memory_gate: bool = False
     embedding_model: str = "hash"
     index_path: str | None = None
+    temporal_retrieval: bool = True
+    index_history: bool = True
+    # 0 keeps every archived revision; a positive value prunes revisions whose
+    # validity ended that many days ago.
+    history_days: int = 0
     memory_path: str | None = None
     mcp_servers: dict[str, Any] = field(default_factory=dict)
 
@@ -256,6 +261,8 @@ class Config:
             ("index", "CASTORCODER_INDEX"),
             ("memory", "CASTORCODER_MEMORY"),
             ("auto_index", "CASTORCODER_AUTO_INDEX"),
+            ("temporal_retrieval", "CASTORCODER_TEMPORAL_RETRIEVAL"),
+            ("index_history", "CASTORCODER_INDEX_HISTORY"),
             ("auto_remember", "CASTORCODER_AUTO_REMEMBER"),
             ("auto_save", "CASTORCODER_AUTO_SAVE"),
             ("trim_tool_outputs", "CASTORCODER_TRIM_TOOL_OUTPUTS"),
@@ -338,6 +345,9 @@ class Config:
         index_path = _env("CASTORCODER_INDEX_PATH")
         if index_path:
             config.index_path = index_path
+        config.history_days = int(
+            _env("CASTORCODER_HISTORY_DAYS", default=str(config.history_days))
+        )
         memory_path = _env("CASTORCODER_MEMORY_PATH")
         if memory_path:
             config.memory_path = memory_path
@@ -377,6 +387,8 @@ class Config:
             raise ValueError("request_timeout must be positive")
         if not self.embedding_model.strip():
             raise ValueError("embedding_model must not be empty")
+        if self.history_days < 0:
+            raise ValueError("history_days must not be negative")
         if self.autonomy_mode not in {"off", "observe", "auto"}:
             raise ValueError("autonomy_mode must be off, observe, or auto")
         if self.autonomy_scope not in {"read", "edit", "execute", "full"}:

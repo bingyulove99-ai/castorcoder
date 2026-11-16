@@ -1,0 +1,26 @@
+# Temporal retrieval labels for the TimelyRAG-style benchmark.
+#
+# Each topic has two revisions with near-identical wording but different
+# symbols.  A query's `as_of` decides which revision is correct, so a plain
+# semantic retriever that only sees the working tree fails the historical
+# queries while the temporal pipeline can reach the archived revision.
+
+[[queries]]
+query = "maximum retry attempts for a failed http request"
+as_of = "2024-03-01"
+gold = ["client.py#retry_limit_legacy"]
+
+[[queries]]
+query = "maximum retry attempts for a failed http request"
+as_of = "2026-01-01"
+gold = ["client.py#retry_limit"]
+
+[[queries]]
+query = "access token lifetime seconds before refresh"
+as_of = "2024-03-01"
+gold = ["auth.py#token_ttl_legacy"]
+
+[[queries]]
+query = "access token lifetime seconds before refresh"
+as_of = "2026-01-01"
+gold = ["auth.py#token_ttl"]

@@ -4,6 +4,19 @@
 
 ## 未发布
 
+- 代码检索引入 TimelyRAG 时间感知重排与历史修订归档：
+  - 新增 `castorcoder/index/temporal.py`：两阶段检索，阶段二按
+    `(1-α)·semantic + α·temporal` 融合语义相似度与有效区间距离。
+  - 查询中的 `as of 2024-03-01`、`before 2023-06`、`上周`、`N 天前` 等时间线索会被解析，
+    语义查询会自动剥离时间短语；`α` 随日期粒度自适应，无时间线索时严格为 0，旧排序不变。
+  - 文件被替换或删除时，旧 chunk 归档到 `chunk_versions`，并记录 `[valid_from, valid_to)`
+    有效区间与向量；历史查询可真正取回旧实现。查询时间早于内容出现时间的候选被排除。
+  - `search_code` 新增 `as_of` 参数；`/search <query> --as-of <date>` 支持日期回看；
+    历史结果标记 `historical=...`。
+  - 新增配置 `temporal_retrieval`、`index_history`、`history_days` 及对应环境变量；
+    默认开启归档且永久保留，可关闭或按天清理。
+  - 新增 `evals/suites/retrieval_temporal.toml`：按 2023/2025 两个带时间戳的修订回放 fixture，
+    时间检索 Recall 1.00，仅工作树基线 0.50。
 - 会话支持树式回退与分支：
   - 新增 `castorcoder/session_tree.py`：每个已完成轮次是一个节点，只保存该轮新增的消息；
     从根到当前节点的路径重建完整上下文，避免分支重复存储整段历史。

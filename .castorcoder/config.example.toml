@@ -19,6 +19,11 @@ use_project_config = true
 index = true
 auto_index = true
 embedding_model = "hash"
+# TimelyRAG-style temporal retrieval: rerank by validity when the query names
+# a time, and archive replaced chunks so "as of <date>" can reach old revisions.
+temporal_retrieval = true
+index_history = true
+history_days = 0  # 0 keeps archived revisions forever
 memory = true
 auto_remember = true
 

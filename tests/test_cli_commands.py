@@ -656,3 +656,16 @@ def test_tree_for_session_uses_the_flat_messages_after_compaction():
     assert restored.messages_for(restored.current) == compacted
     # The earlier turn is still reachable with its original detail.
     assert restored.rewind("t1")[1]["content"] == "first"
+
+
+def test_split_search_arguments_supports_as_of():
+    assert cli._split_search_arguments("validate path --as-of 2024-03-01") == (
+        "validate path",
+        "2024-03-01",
+    )
+    assert cli._split_search_arguments("--as-of=2024-03-01 validate path") == (
+        "validate path",
+        "2024-03-01",
+    )
+    assert cli._split_search_arguments("plain query") == ("plain query", None)
+    assert cli._split_search_arguments("--at 2024-03 retry") == ("retry", "2024-03")

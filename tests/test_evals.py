@@ -666,3 +666,24 @@ def test_retrieval_k_sweep(tmp_path):
     assert list(metrics["by_k"]) == ["1", "3", "5", "10", "20"]
     recalls = [metrics["by_k"][key]["bm25"]["recall"] for key in metrics["by_k"]]
     assert recalls == sorted(recalls)
+
+
+def test_temporal_retrieval_suite_beats_the_working_tree_baseline(tmp_path):
+    suite = load_suite(ROOT / "evals" / "suites" / "retrieval_temporal.toml")
+    task = suite.tasks[0]
+    assert task.revisions and task.modes == ["temporal", "hybrid"]
+
+    results = run_suite(suite, EvalOptions(work_root=tmp_path / "work"))
+    assert len(results) == 1
+    result = results[0]
+    assert result.passed, result.reason
+    assert result.metrics["by_mode"]["temporal"]["recall"] == 1.0
+    assert result.metrics["by_mode"]["hybrid"]["recall"] < 1.0
+    retrieved = {
+        query["query"]: query["retrieved"] for query in result.metrics["queries"]
+    }
+    assert any(
+        "client.py" in location
+        for locations in retrieved.values()
+        for location in locations
+    )

@@ -20,7 +20,13 @@ _HEADING = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
 
 @dataclass(frozen=True)
 class Chunk:
-    """One retrievable unit of a file."""
+    """One retrievable unit of a file.
+
+    The temporal fields are filled in by the store.  ``valid_from`` is the
+    file mtime the content was indexed from and ``valid_to`` the moment a
+    later revision replaced it; ``historical`` marks an archived revision that
+    no longer matches the working tree.
+    """
 
     path: str
     symbol: str
@@ -28,6 +34,9 @@ class Chunk:
     start_line: int
     end_line: int
     content: str
+    valid_from: float | None = None
+    valid_to: float | None = None
+    historical: bool = False
 
     @property
     def location(self) -> str:

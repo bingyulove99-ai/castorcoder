@@ -218,3 +218,23 @@ def test_memory_writer_skips_trivial_runs(tmp_path):
         [{"role": "assistant", "content": "hello"}],
         AgentStats(run_id="run", tool_calls=0),
     ) == []
+
+
+def test_memory_store_like_fallback_and_dimension_guard(tmp_path):
+    import sqlite3
+
+    store = _store(tmp_path)
+    store.add("Deploy uses a blue-green rollout", kind="convention")
+    store.fts_enabled = False
+    assert store.search("deploy rollout")
+
+    # A stale vector from another embedding model must be ignored, not crash.
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(
+            "UPDATE memory_embeddings SET dim = 2, vector = ?", (b"\x00" * 8,)
+        )
+    assert store.search("deploy rollout")
+
+    store.fts_enabled = True
+    assert store._search_lexical("!!!", limit=5) == []
+    assert store.search("") == []

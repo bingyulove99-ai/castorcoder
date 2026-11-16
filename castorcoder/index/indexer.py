@@ -95,11 +95,17 @@ class CodeIndex:
         embedder: Embedder | None = None,
         max_file_bytes: int = MAX_FILE_BYTES,
         auto_build: bool = True,
+        history: bool = True,
+        history_days: float = 0,
+        temporal: bool = True,
     ) -> None:
         self.workspace = workspace if isinstance(workspace, Workspace) else Workspace(workspace)
         self.embedder = embedder or HashingEmbedder()
         self.max_file_bytes = max(1_000, max_file_bytes)
         self.auto_build = auto_build
+        self.history = history
+        self.history_days = max(0.0, float(history_days))
+        self.temporal = temporal
         path = Path(db_path) if db_path else self.workspace.root / ".castorcoder" / "index.db"
         self.db_path = path.expanduser().resolve()
         self.store = CodeStore(
@@ -109,7 +115,7 @@ class CodeIndex:
         )
         self._index_checked = False
 
-    def update(self, *, force: bool = False) -> IndexStats:
+    def update(self, *, force: bool = False, valid_at: float | None = None) -> IndexStats:
         started = time.perf_counter()
         stats = IndexStats()
         known = self.store.known_file_hashes()
@@ -119,7 +125,8 @@ class CodeIndex:
             stats.files_seen += 1
             try:
                 relative = path.relative_to(self.workspace.root).as_posix()
-            except ValueError:
+                modified = path.stat().st_mtime
+            except (ValueError, OSError):
                 continue
             seen.add(relative)
             try:
@@ -135,21 +142,36 @@ class CodeIndex:
                 or path.suffix.lower() in SKIP_SUFFIXES
                 or b"\x00" in raw[:8_192]
             ):
-                self.store.delete_file(relative)
+                self.store.delete_file(
+                    relative, keep_history=self.history, valid_to=valid_at
+                )
                 continue
 
             chunks = chunk_file(path, rel_path=relative)
             if not chunks:
-                self.store.delete_file(relative)
+                self.store.delete_file(
+                    relative, keep_history=self.history, valid_to=valid_at
+                )
                 continue
-            self.store.replace_file(relative, digest, chunks)
+            self.store.replace_file(
+                relative,
+                digest,
+                chunks,
+                valid_from=modified,
+                keep_history=self.history,
+            )
             stats.files_indexed += 1
 
         for relative in sorted(set(known) - seen):
-            self.store.delete_file(relative)
+            self.store.delete_file(
+                relative, keep_history=self.history, valid_to=valid_at
+            )
             stats.files_removed += 1
 
-        stats.chunks = int(self.store.stats()["chunks"])
+        if self.history:
+            self.store.prune_versions(self.history_days)
+        stored = self.store.stats()
+        stats.chunks = int(stored["chunks"])
         stats.duration_ms = (time.perf_counter() - started) * 1000
         return stats
 
@@ -169,8 +191,17 @@ class CodeIndex:
         path_prefix: str | None = None,
         mode: str = "hybrid",
         exclude_prefixes: tuple[str, ...] | list[str] = (),
+        as_of: str | float | int | None = None,
+        temporal: bool | None = None,
+        now: float | None = None,
     ) -> list[SearchHit]:
         self.ensure_indexed()
+        if not self.temporal:
+            allow_temporal: bool | None = False
+        elif temporal is None:
+            allow_temporal = None
+        else:
+            allow_temporal = bool(temporal)
         return hybrid_search(
             self.store,
             query,
@@ -178,11 +209,15 @@ class CodeIndex:
             path_prefix=path_prefix,
             mode=mode,
             exclude_prefixes=exclude_prefixes,
+            as_of=as_of,
+            temporal=allow_temporal,
+            now=now,
         )
 
     def stats(self) -> dict[str, object]:
         result = self.store.stats()
         result["workspace"] = str(self.workspace.root)
+        result["history"] = self.history
         return result
 
     def clear(self) -> None:

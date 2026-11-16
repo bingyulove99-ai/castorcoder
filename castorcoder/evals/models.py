@@ -33,6 +33,9 @@ class EvalTask:
     steps: list[ScriptedStep] = field(default_factory=list)
     queries: list[dict[str, Any]] = field(default_factory=list)
     facts: list[dict[str, Any]] = field(default_factory=list)
+    # Retrieval tasks can replay fixture revisions before indexing, which is
+    # how temporal benchmarks build a real archive history.
+    revisions: list[dict[str, Any]] = field(default_factory=list)
     k: int = 5
     modes: list[str] = field(default_factory=lambda: ["hybrid"])
     ks: list[int] = field(default_factory=list)
@@ -187,6 +190,11 @@ def _task_from_dict(raw: dict[str, Any]) -> EvalTask:
         steps=steps,
         queries=[dict(item) for item in raw.get("queries", []) or [] if isinstance(item, dict)],
         facts=[dict(item) for item in raw.get("facts", []) or [] if isinstance(item, dict)],
+        revisions=[
+            dict(item)
+            for item in raw.get("revisions", []) or []
+            if isinstance(item, dict)
+        ],
         k=int(raw.get("k", 5)),
         modes=[str(mode) for mode in raw.get("modes", []) or []] or ["hybrid"],
         ks=[int(value) for value in raw.get("ks", []) or []],

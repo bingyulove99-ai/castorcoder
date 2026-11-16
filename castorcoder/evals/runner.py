@@ -23,6 +23,7 @@ from ..agent import Agent
 from ..events import AgentEvent, EventBus
 from ..index.embedder import HashingEmbedder
 from ..index.indexer import CodeIndex
+from ..index.temporal import parse_as_of
 from ..llm import LLM, LLMResponse, ToolCall
 from ..memory.store import MemoryStore
 from ..tools import create_tools
@@ -238,16 +239,33 @@ def run_retrieval_task(task: EvalTask, options: EvalOptions) -> TaskResult:
         return TaskResult(task.id, task.kind, False, reason="fixture is missing")
     if not task.queries:
         return TaskResult(task.id, task.kind, False, reason="no queries configured")
-    workspace = Workspace(task.fixture_path)
     db_dir = _make_work_dir(options.work_root, f"{task.id}-db")
+    revision_workspace: Path | None = None
+    if task.revisions:
+        revision_workspace = _make_work_dir(options.work_root, f"{task.id}-ws")
+        workspace = Workspace(revision_workspace)
+    else:
+        workspace = Workspace(task.fixture_path)
     try:
         index = CodeIndex(
             workspace,
             db_path=db_dir / "index.db",
             embedder=HashingEmbedder(),
             auto_build=False,
+            history=True,
+            # Benchmarks replay dated revisions; keep them out of the default
+            # retention window so an old revision is not pruned before use.
+            history_days=3650,
         )
-        stats = index.update(force=True)
+        if task.revisions:
+            for position, revision in enumerate(task.revisions):
+                _apply_revision(task.fixture_path, revision_workspace, revision)
+                stats = index.update(
+                    force=position == 0,
+                    valid_at=_revision_time(revision),
+                )
+        else:
+            stats = index.update(force=True)
         k_values = task.ks or [task.k]
         by_k: dict[int, dict[str, dict[str, Any]]] = {}
         for k_value in k_values:
@@ -261,11 +279,15 @@ def run_retrieval_task(task: EvalTask, options: EvalOptions) -> TaskResult:
                     if isinstance(gold, str):
                         gold = [gold]
                     labels = [_normalize_gold(str(item), task.gold_level) for item in gold]
+                    # Plain hybrid is the temporal baseline: it must not see
+                    # the as_of field, otherwise the ablation is meaningless.
+                    query_as_of = None if mode == "hybrid" else query.get("as_of")
                     hits = index.search(
                         text,
                         k=k_value,
                         mode=mode,
                         exclude_prefixes=task.exclude,
+                        as_of=query_as_of,
                     )
                     metrics = evaluate_ranking(
                         labels,
@@ -328,6 +350,41 @@ def run_retrieval_task(task: EvalTask, options: EvalOptions) -> TaskResult:
         )
     finally:
         shutil.rmtree(db_dir, ignore_errors=True)
+        if revision_workspace is not None:
+            shutil.rmtree(revision_workspace, ignore_errors=True)
+
+
+def _revision_time(revision: dict[str, Any]) -> float | None:
+    value = revision.get("at")
+    if value is None or value == "":
+        return None
+    return parse_as_of(str(value)).query_time
+
+
+def _apply_revision(
+    root: Path,
+    destination: Path,
+    revision: dict[str, Any],
+) -> None:
+    """Overlay one fixture revision and stamp its files with the revision time."""
+
+    name = str(revision.get("dir") or "").strip()
+    source = (root / name).resolve() if name else root
+    if not source.is_dir():
+        raise ValueError(f"revision directory not found: {source}")
+    epoch = _revision_time(revision)
+    for path in sorted(source.rglob("*")):
+        if not path.is_file():
+            continue
+        target = destination / path.relative_to(source)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
+        if epoch is not None:
+            os.utime(target, (epoch, epoch))
+    for relative in revision.get("remove", []) or []:
+        candidate = destination / str(relative)
+        if candidate.is_file():
+            candidate.unlink()
 
 
 def run_memory_retrieval_task(task: EvalTask, options: EvalOptions) -> TaskResult:
