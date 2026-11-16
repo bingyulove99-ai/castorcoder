@@ -1,0 +1,35 @@
+# CastorCoder SuperAgent Harness example.
+# Copy the [castorcoder] and [[castorcoder.autonomy_rules]] blocks into
+# .castorcoder/config.toml, or pass this file with --config.
+
+[castorcoder]
+superagent = true
+autonomy_mode = "observe"          # off | observe | auto
+autonomy_scope = "edit"            # read | edit | execute | full
+background_jobs = true
+job_wait_seconds = 5
+max_open_work = 8
+max_running_jobs = 4
+isolate_work = true
+worktree_prepare = ""              # e.g. "uv sync" or "pnpm install"
+auto_wake = false                  # opt in to bounded automatic continuation
+max_wakeups = 2
+
+# Inferred (proactive) work must match one of these written rules.
+# In observe mode the match is recorded as a proposal; a person accepts it
+# with /work accept. In auto mode it starts immediately.
+[[castorcoder.autonomy_rules]]
+id = "cleanup"
+title = "Routine cleanup"
+instruction = "Remove dead code found during normal work; do not change public APIs."
+scope = "edit"
+keywords = ["cleanup", "dead code"]
+enabled = true
+
+[[castorcoder.autonomy_rules]]
+id = "docs"
+title = "Documentation drift"
+instruction = "Update documentation that contradicts code just changed."
+scope = "read"
+keywords = ["docs", "documentation"]
+enabled = true

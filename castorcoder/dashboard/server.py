@@ -24,6 +24,10 @@ from pathlib import Path
 from typing import Any
 
 from .. import __version__
+from ..harness.board import WorkBoard, load_work_snapshot
+from ..harness.health import load_health_snapshot
+from ..harness.jobs import BackgroundJobManager, load_job_snapshot
+from ..harness.ledger import HarnessLedger
 from ..metrics import UsageLedger
 from ..session import list_sessions
 from .page import DASHBOARD_HTML
@@ -177,8 +181,95 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._handle_usage()
         elif path == "/api/gate":
             self._handle_gate()
+        elif path == "/api/work":
+            self._handle_work()
+        elif path == "/api/jobs":
+            self._handle_jobs()
+        elif path == "/api/health":
+            self._handle_health()
+        elif path == "/api/decisions":
+            self._handle_decisions()
         else:
             self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length > 64_000:
+            self._send_json({"error": "request too large"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        body: dict[str, Any] = {}
+        if length:
+            raw = self.rfile.read(length)
+            try:
+                parsed_body = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                self._send_json({"error": "invalid JSON body"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if isinstance(parsed_body, dict):
+                body = parsed_body
+        try:
+            handled = self._handle_post(path, body)
+        except Exception as exc:
+            self._send_json(
+                {"error": f"{type(exc).__name__}: {exc}"},
+                status=HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
+            return
+        if not handled:
+            self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
+
+    def _handle_post(self, path: str, body: dict[str, Any]) -> bool:
+        work_match = re.fullmatch(r"/api/work/(\d+)/(accept|answer|stop|complete)", path)
+        if work_match:
+            item_id = int(work_match.group(1))
+            action = work_match.group(2)
+            board = WorkBoard(self.workspace_root)
+            try:
+                if action == "accept":
+                    from ..config import Config
+                    from ..harness.policy import HarnessPolicy
+
+                    cfg = Config.from_env(workspace=self.workspace_root)
+                    policy = HarnessPolicy.from_config(
+                        mode=cfg.autonomy_mode,
+                        scope=cfg.autonomy_scope,
+                        rules=cfg.autonomy_rules,
+                    )
+                    item = board.accept(item_id, policy)
+                elif action == "answer":
+                    answer = str(body.get("answer") or "").strip()
+                    if not answer:
+                        self._send_json(
+                            {"error": "answer is required"}, status=HTTPStatus.BAD_REQUEST
+                        )
+                        return True
+                    item = board.answer(item_id, answer)
+                elif action == "stop":
+                    item = board.stop(item_id, str(body.get("reason") or ""))
+                else:
+                    item = board.complete(
+                        item_id, str(body.get("outcome") or "completed from the dashboard")
+                    )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return True
+            self._send_json({"ok": True, "item": item})
+            return True
+        job_match = re.fullmatch(r"/api/jobs/([A-Za-z0-9_-]+)/kill", path)
+        if job_match:
+            manager = BackgroundJobManager(self.workspace_root)
+            job = manager.kill(job_match.group(1))
+            if job is None:
+                self._send_json({"error": "unknown job"}, status=HTTPStatus.NOT_FOUND)
+            else:
+                self._send_json({"ok": True, "job": job.as_dict()})
+            return True
+        return False
 
     def _send_html(self, content: str) -> None:
         raw = content.encode("utf-8")
@@ -220,6 +311,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 model = str(_summarize_events(_read_trace_events(path))["model"] or "")
                 if model:
                     break
+        try:
+            work = load_work_snapshot(self.workspace_root)["summary"]
+            jobs = load_job_snapshot(self.workspace_root)
+            health = load_health_snapshot(self.workspace_root)
+        except Exception:
+            work, jobs, health = {}, {}, {}
         self._send_json({
             "version": __version__,
             "workspace": str(self.workspace_root),
@@ -228,7 +325,39 @@ class DashboardHandler(BaseHTTPRequestHandler):
             "session_count": len(sessions),
             "spend_usd": usage["cost_usd"],
             "model": model,
+            "work": work,
+            "jobs": jobs,
+            "health": health,
         })
+
+    def _handle_work(self) -> None:
+        try:
+            self._send_json(load_work_snapshot(self.workspace_root))
+        except Exception as exc:
+            self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    def _handle_jobs(self) -> None:
+        try:
+            self._send_json(load_job_snapshot(self.workspace_root))
+        except Exception as exc:
+            self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    def _handle_health(self) -> None:
+        try:
+            self._send_json(load_health_snapshot(self.workspace_root))
+        except Exception as exc:
+            self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    def _handle_decisions(self) -> None:
+        try:
+            ledger = HarnessLedger(self.workspace_root)
+            self._send_json({
+                "decisions": ledger.decisions(limit=50),
+                "triggers": ledger.recent("trigger", limit=50),
+                "summary": ledger.summary(),
+            })
+        except Exception as exc:
+            self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def _handle_sessions(self) -> None:
         self._send_json(list_sessions(limit=100, workspace=self.workspace_root))

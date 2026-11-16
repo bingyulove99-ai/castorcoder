@@ -32,6 +32,65 @@ class PermissionPolicy:
         return True
 
 
+_SCOPE_RISKS = {
+    "read": {"read"},
+    "edit": {"read", "write"},
+    "execute": {"read", "write", "execute"},
+    "full": {"read", "write", "execute", "delegate"},
+}
+
+# Internal coordination tools do not touch the workspace, so a read-only
+# mandate can still update its own reports and ask a question.
+_SCOPE_INTERNAL = {"work_item", "worker_report", "task_board", "ask_user"}
+
+_VERIFY_COMMAND = re.compile(
+    r"(?i)^\s*(?:cd\s+[^;&|]+\s*&&\s*)?(?:"
+    r"pytest|py\.test|tox|nox|ruff|mypy|pyright|"
+    r"python\s+-m\s+(?:pytest|unittest|ruff|mypy)|"
+    r"npm\s+(?:test|run\s+(?:test|lint|typecheck))|pnpm\s+(?:test|lint)|"
+    r"yarn\s+(?:test|lint)|cargo\s+(?:test|check|clippy)|go\s+test|"
+    r"dotnet\s+test|make\s+(?:test|check)|mvn\s+test|gradle\s+test"
+    r")\b[^;&|<>$`]*$"
+)
+
+
+class ScopePolicy:
+    """Enforce the active work item's mandate scope at the tool boundary.
+
+    ``read`` is a real boundary; ``edit`` permits focused verification commands
+    but not background jobs or delegation; ``execute`` and ``full`` open the
+    remaining risks.  The workspace and permission policy still apply.
+    """
+
+    def __init__(self, scope_provider) -> None:
+        self.scope_provider = scope_provider
+
+    def current(self) -> str | None:
+        try:
+            value = self.scope_provider() if self.scope_provider else None
+        except Exception:
+            return None
+        return value if value in _SCOPE_RISKS else None
+
+    def allows(self, tool: Tool, arguments: dict) -> bool:
+        scope = self.current()
+        if scope is None or tool.name in _SCOPE_INTERNAL:
+            return True
+        if scope == "full":
+            return True
+        if scope == "edit" and tool.name == "bash":
+            command = str((arguments or {}).get("command") or "")
+            return bool(_VERIFY_COMMAND.search(command))
+        return tool.risk in _SCOPE_RISKS[scope]
+
+    def reason(self, tool: Tool) -> str:
+        scope = self.current() or "unrestricted"
+        return (
+            f"active work item scope '{scope}' does not permit {tool.risk} "
+            f"tool {tool.name}"
+        )
+
+
 @dataclass
 class ToolExecution:
     tool_call_id: str
@@ -92,6 +151,7 @@ class ToolExecutor:
         approval_callback: ApprovalCallback | None = None,
         max_output_chars: int = 15_000,
         max_parallel: int = 8,
+        scope_provider=None,
     ) -> None:
         self.registry = registry
         self.event_bus = event_bus or EventBus()
@@ -99,6 +159,7 @@ class ToolExecutor:
         self.approval_callback = approval_callback
         self.max_output_chars = max(1_000, max_output_chars)
         self.max_parallel = max(1, max_parallel)
+        self.scope_policy = ScopePolicy(scope_provider) if scope_provider else None
 
     def execute(self, tool_call, run_id: str, cancel_event=None) -> ToolExecution:
         started = time.perf_counter()
@@ -136,6 +197,19 @@ class ToolExecutor:
 
         if not self.policy.allows(tool):
             reason = f"permission mode '{self.policy.mode}' blocks {tool.risk} tools"
+            approved = bool(
+                self.approval_callback
+                and self.approval_callback(tool.name, tool_call.arguments, reason)
+            )
+            if not approved:
+                return self._finish(
+                    tool_call, run_id, started, f"Blocked: {reason}", False
+                )
+
+        if self.scope_policy is not None and not self.scope_policy.allows(
+            tool, tool_call.arguments
+        ):
+            reason = self.scope_policy.reason(tool)
             approved = bool(
                 self.approval_callback
                 and self.approval_callback(tool.name, tool_call.arguments, reason)

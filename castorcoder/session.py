@@ -17,7 +17,7 @@ from .paths import home as _home
 SESSIONS_DIR = _home() / "sessions"
 LEGACY_SESSIONS_DIR = SESSIONS_DIR
 LEGACY_SESSIONS_DIRS = (SESSIONS_DIR,)
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _SAFE_SESSION_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _LAST_POINTER = "last_session.json"
 
@@ -110,6 +110,7 @@ def save_session(
     model: str,
     session_id: str | None = None,
     metadata: dict[str, Any] | None = None,
+    tree: dict[str, Any] | None = None,
 ) -> str:
     """Atomically save a session and return its sanitized identifier."""
 
@@ -124,6 +125,11 @@ def save_session(
         "messages": _without_empty_assistant_tail(messages),
         "metadata": metadata or {},
     }
+    # Node messages are stored verbatim: trimming a turn's tail here would
+    # desynchronise a branch from the flat ``messages`` list, which only trims
+    # the very end of the conversation.
+    if isinstance(tree, dict):
+        data["tree"] = tree
     path = _session_path(session_id, root=sessions_dir)
     try:
         temporary = path.with_suffix(f".{uuid.uuid4().hex}.tmp")

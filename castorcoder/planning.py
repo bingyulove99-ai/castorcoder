@@ -98,6 +98,7 @@ class TaskTool(Tool):
         "Use list to inspect the current plan and update progress as work completes."
     )
     parallel_safe = False
+    cacheable = False
     timeout_s = 15.0
     parameters = {
         "type": "object",

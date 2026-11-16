@@ -14,8 +14,8 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-282%20passed-brightgreen.svg)](#验证与实测)
-[![Coverage](https://img.shields.io/badge/coverage-82%25-brightgreen.svg)](#验证与实测)
+[![Tests](https://img.shields.io/badge/tests-340%20passed-brightgreen.svg)](#验证与实测)
+[![Coverage](https://img.shields.io/badge/coverage-81%25-brightgreen.svg)](#验证与实测)
 [![Version](https://img.shields.io/badge/version-1.3.0-informational.svg)](CHANGELOG.md)
 
 [更新日志](CHANGELOG.md) · [评测数据集](evals/datasets/README.md)
@@ -36,6 +36,7 @@
 - [MCP 工具生态](#mcp-工具生态)
 - [代码索引与混合检索](#代码索引与混合检索)
 - [长期记忆](#长期记忆)
+- [SuperAgent 工单与后台任务](#superagent-工作项与后台任务)
 - [开发者驾驶舱](#开发者驾驶舱)
 - [确定性工作流与发布门禁](#确定性工作流与发布门禁)
 - [作为 Python 库使用](#作为-python-库使用)
@@ -116,6 +117,21 @@ CastorCoder 是一个运行在终端里的 AI 编程 Agent。它保留 Claude Co
 - **轮次审计**：`TurnAuditor` 检查工具调用成对性、未处理异常、路径越界与 Python 语法。
 - **发布门禁**：`castorcoder gate` 依次运行单元测试与离线回归套件，输出结构化结论并写入 `.castorcoder/gate_report.json`。
 
+### SuperAgent Harness
+
+参考 DeepSeek `dsh-superagent` 原型移植并扩展的自主工作层，把“一次对话”升级为可授权、可派工、可追踪、可恢复的工作项：
+
+- **工单与阶段**：`work_item` 为实质工作建立授权单元（mandate），记录范围、规则与策略版本；阶段由最新报告、注意力与 assignment 推导：`observed`、`queued`、`working`、`idle`、`awaiting_answer`、`awaiting_review`、`blocked`、`failed`、`interrupted`、`done`、`stopped`。
+- **书面自主性规则**：`off / observe / auto` 三档；`auto` 不再放行任意推断工作，必须匹配 `autonomy_rules` 中一条已启用、范围覆盖、关键词匹配的规则。默认 `observe`，先记录“本来会做”的提案，再由 `/work accept` 接受。
+- **mandate 再验证**：恢复会话时撤销不再满足当前策略的 inferred 授权，并把中断工单标记为 `interrupted`，避免旧授权悄悄继续。
+- **结构化报告**：模型用 `progress / waiting / ready / blocked / failed / dropped / completed` 报告进展；`ready` 表示已自检待复核，`blocked` 与 `failed` 表示必须由人处理。
+- **单问题注意力协议**：`ask` 只允许一个具体问题，可带选项；交互模式立即询问，非交互模式记录为 `awaiting_answer`，之后可用 `/work answer` 补答。
+- **范围真正生效**：激活工单后，`read` 会拦截写文件与 Shell；`edit` 只允许写文件和聚焦验证命令（pytest、ruff、mypy、npm test 等）；`execute` / `full` 才放开长命令与后台任务。
+- **隔离派工**：`work_item action=dispatch` 或 `/work dispatch` 为工单创建 Git worktree（分支 `castorcoder/W*`），在独立 worker 中执行，worker 只能通过 `worker_report` 回报；assignment、workspace 与准备命令结果全部落盘。
+- **可靠后台任务**：`background_job` 启动长命令并立即返回；日志、PID、退出码持久化。通知走 outbox：模型成功看到结果后才确认，运行失败会放回队列，崩溃也不会丢。重启后未接管的进程标记为 `interrupted`；可选 `--auto-wake` 在任务完成后带上限地自动续航。
+- **恢复协议**：恢复会话时完整重放历史、标记中断、再验证 mandate，并通过 outbox 注入恢复说明，要求先检查工作区与 Git 状态，避免重复外部动作。
+- **审计与健康**：`ledger.jsonl` 记录 trigger、decision、work、dispatch、recovery；`/work decisions`、`/work triggers` 与 `/health` 可查；驾驶舱提供 `/api/health`、`/api/decisions` 和工单操作按钮。
+
 ### 可观测性
 
 - **结构化事件**：模型轮次、工具调用、压缩、裁剪、记忆召回/写入、失败与停止原因统一产生事件。
@@ -127,14 +143,14 @@ CastorCoder 是一个运行在终端里的 AI 编程 Agent。它保留 Claude Co
 
 - **Markdown 流式渲染**：标题、列表、代码围栏和表格按块渲染，而不是把 `##` 和反引号原样打到终端。
 - **推理展示分级**：`brief` 先展示一小段再隐藏，`full` 完整流式展示，`off` 不展示。
-- **会话自动保存**：每轮结束自动保存；`castorcoder -c` 续聊本工作区最近会话，`/new` 新建，`/sessions` 列表，`/resume` 方向键选择器。
+- **会话自动保存与分支回退**：每轮结束自动保存；`castorcoder -c` 续聊本工作区最近会话，`/new` 新建，`/sessions` 列表，`/resume` 方向键选择器；`/tree` 查看轮次树，`/rewind` 回到任意一轮并保留旧分支继续对话。
 - **终端编码兼容**：检测到 GBK/cp936 控制台无法编码绘制字符时，自动切换为 UTF-8 输出。
 
 ### 工程化
 
 - **分层配置**：默认值 < 全局 TOML < 项目 TOML < 环境变量 < 命令行参数。
 - **完整 CLI**：doctor、单次任务、交互模式、会话恢复、Dashboard、门禁、Graph 子命令。
-- **自动化验证**：282 项测试、82% 分支覆盖率；CI 覆盖 3 个操作系统 × 4 个 Python 版本。
+- **自动化验证**：340 项测试、81% 分支覆盖率；CI 覆盖 3 个操作系统 × 4 个 Python 版本。
 - **本地评测**：脚本化轨迹、35 条查询的检索消融与 k 扫描、记忆召回、真实模型任务，以及固定校验和的 HumanEval / MBPP 适配器。
 
 ---
@@ -266,7 +282,22 @@ castorcoder -r              # 方向键选择历史会话
 castorcoder -r 20261112_153000_ab12   # 直接恢复指定会话
 ```
 
-会话会在每轮结束后自动保存。恢复时会带回历史消息、模型和任务板，并回显最近几轮对话。不同工作区的会话互相隔离，`castorcoder -c` 不会串到别的项目。
+会话会在每轮结束后自动保存。恢复时会带回历史消息、模型与任务板，并**完整重放全部对话**：用户与助手消息按 Markdown 渲染，工具调用以紧凑回执显示，不再只显示最近 4 条截断消息。`/transcript [N]` 可随时再次重放，或只查看最近 N 轮。不同工作区的会话互相隔离，`castorcoder -c` 不会串到别的项目。
+
+### 会话回退与分支
+
+会话内部按“轮”组织成一棵树，而不是只能向前追加的列表：
+
+```text
+/tree                 # 查看所有轮次与分支，* 标记当前位置
+/rewind               # 方向键选择要回到的轮次
+/rewind 2             # 按 /tree 中的编号回到第 2 轮之后
+/rewind t3            # 按节点 ID 回到指定轮次
+```
+
+回到第 1 轮后直接提出新问题，就会从该节点长出**新分支**；原来的第 2、3 轮不会被删除，之后仍可 `/rewind` 回去继续。回退或切换节点后，终端会完整重放该分支的对话，界面内容与选中的节点一致。
+
+每个节点只保存该轮新增的消息，因此分支不会成倍复制整段历史。`/compact` 会把当前节点改写为压缩后的完整快照，同时保留旧分支的原始内容。旧版本（schema 1/2）的平铺会话在加载时会自动合成一条线性轮次树，仍然可以逐轮回退。
 
 ### 选择思考强度
 
@@ -320,6 +351,39 @@ castorcoder --rebuild-index -p "定位工作区路径校验的实现位置"
 ```
 
 运行前会自动召回相关记忆并作为“检索到的数据”注入，运行后可自动沉淀；记忆按工作区隔离，不会跨项目污染。
+
+### SuperAgent 工作项与后台任务
+
+让 Agent 处理一个多步骤任务，它会用 `work_item` 建立工单并持续报告阶段：
+
+```text
+把检索模块的缓存命中率统计补上，并补测试；完成后先自检再告诉我。
+```
+
+查看工单与后台任务：
+
+```text
+/work                         # 按“需要人处理”优先排序
+/work show 1                  # 完整报告、mandate、问题与 assignment
+/work answer 1 use JSON       # 回答挂起的问题
+/work accept 2                # 接受 observe 模式记录的建议工作
+/work activate 1              # 激活 W1 的 mandate 范围
+/work dispatch 1              # 在 worktree 中派工给独立 worker
+/work assignments 1           # 查看派工历史
+/work cleanup 1               # 删除工单 worktree
+/work rules                   # 查看自主性规则
+/work decisions               # 查看准入决策账本
+/autonomy observe             # 切换自主性模式并再验证 mandate
+/health                       # 检查工单、任务、outbox、规则与 worktree
+/work stop 1 需求已取消        # 停止工单
+/jobs                         # 后台任务列表
+/jobs output job-1            # 查看日志
+/jobs kill job-1              # 终止任务
+```
+
+模型在长测试、构建或启动服务时使用 `background_job`，随后继续其他工作或结束本轮；任务完成结果会通过 outbox 在下一轮可靠出现，不需要 `sleep` 或轮询。
+
+推断工作必须在 `autonomy_rules` 中匹配一条书面规则；默认 `observe` 只记录提案。派工需要 Git 仓库才能创建独立 worktree；非 Git 工作区会明确退化为共享目录。完整规则、阶段推导、outbox 与派工细节见 [docs/SUPERAGENT_HARNESS.md](docs/SUPERAGENT_HARNESS.md)。
 
 ### 开发者驾驶舱
 
@@ -378,6 +442,13 @@ castorcoder [选项] [子命令]
 | `--max-cost N` | 估算费用上限（美元），超出前停止 |
 | `--no-web` | 禁用 `web_search` 与 `web_fetch` |
 | `--no-ask` | 禁用 `ask_user` 工具 |
+| `--no-superagent` | 关闭 SuperAgent 工单、后台任务与恢复协议 |
+| `--autonomy MODE` | 推断工作的自主性：`off`、`observe`、`auto`，默认 `observe` |
+| `--work-scope SCOPE` | 工单默认范围：`read`、`edit`、`execute`、`full` |
+| `--no-background-jobs` | 禁用 `background_job` 工具 |
+| `--no-isolate` | 派工使用主工作区，不创建 Git worktree |
+| `--worktree-prepare COMMAND` | 在新建 worktree 中执行一次准备命令，例如 `uv sync` |
+| `--auto-wake` | 后台任务完成后带上限地自动续航（默认关闭） |
 | `--no-trim` | 不裁剪旧工具结果 |
 | `--no-save` | 关闭每轮自动保存 |
 | `--no-status` | 关闭实时状态行 |
@@ -428,6 +499,10 @@ castorcoder-eval --suite evals/suites/retrieval_repo.toml --verbose
 | `/tools` | 工具列表及风险分类 |
 | `/skills` | 已发现的 Skill 元数据 |
 | `/tasks` | 当前任务板 |
+| `/work [list / show / new / accept / activate / dispatch / assignments / cleanup / answer / stop / complete / rules / decisions / triggers / revalidate]` | SuperAgent 工单、规则、派工、审计与待回答问题 |
+| `/autonomy [off / observe / auto]` | 查看或切换自主性模式，并再验证现有 mandate |
+| `/health` | 检查工单板、后台任务、outbox、账本、worktree 与规则状态 |
+| `/jobs [list / output / wait / kill]` | 后台任务状态、日志与终止 |
 | `/model [name]` | 查看或切换模型 |
 | `/effort [level]` | 选择思考强度：`auto`、`off`、`low`、`medium`、`high`、`max` |
 | `/reasoning [brief / full / off]` | 控制推理过程展示量 |
@@ -442,7 +517,10 @@ castorcoder-eval --suite evals/suites/retrieval_repo.toml --verbose
 | `/memory list / search / stats / forget / gc` | 长期记忆管理 |
 | `/save [name]` | 原子保存会话，可指定自定义 ID |
 | `/sessions [--all]` | 列出本工作区会话，`--all` 查看所有工作区 |
-| `/resume [id]` | 打开会话选择器，或按编号/ID 直接恢复 |
+| `/resume [id]` | 打开会话选择器，或按编号/ID 直接恢复；恢复后完整重放历史 |
+| `/tree` | 查看当前会话的轮次树、分支与当前位置 |
+| `/rewind [编号 / ID]` | 回到之前某一轮；旧轮次保留为分支，之后可再次切回 |
+| `/transcript [N]` | 再次完整重放当前对话，可只显示最近 N 轮 |
 | `/dashboard [port]` | 在后台线程启动本地驾驶舱 |
 | `/trace` | 显示当前 JSONL 追踪路径 |
 | `/config` | 显示脱敏后的有效配置 |
@@ -521,6 +599,39 @@ memory = true
 auto_remember = true
 memory_gate = false
 
+# SuperAgent harness
+superagent = true
+autonomy_mode = "observe"           # off | observe | auto
+autonomy_scope = "edit"             # read | edit | execute | full
+background_jobs = true
+job_wait_seconds = 5
+max_open_work = 8
+max_running_jobs = 4
+isolate_work = true
+worktree_prepare = ""
+auto_wake = false
+max_wakeups = 2
+
+[[castorcoder.autonomy_rules]]
+id = "cleanup"
+title = "Routine cleanup"
+instruction = "Remove dead code found during normal work; do not change public APIs."
+scope = "edit"
+keywords = ["cleanup", "dead code"]
+enabled = true
+
+[[castorcoder.autonomy_rules]]
+id = "docs"
+title = "Documentation drift"
+instruction = "Update documentation that contradicts the code just changed."
+scope = "read"
+keywords = ["docs", "documentation"]
+enabled = true
+```
+
+完整示例见 [`examples/superagent.toml`](examples/superagent.toml)。
+
+```toml
 [mcp.servers.filesystem]            # 仅在使用 --mcp 时启动
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
@@ -553,6 +664,18 @@ risk = "read"
 | `max_consecutive_failures` | `CASTORCODER_MAX_CONSECUTIVE_FAILURES` | `6` | 连续失败停止阈值 |
 | `web_tools` | `CASTORCODER_WEB_TOOLS` | `true` | 启用网页工具 |
 | `ask_user` | `CASTORCODER_ASK_USER` | `true` | 启用交互提问 |
+| `superagent` | `CASTORCODER_SUPERAGENT` | `true` | 启用工单、后台任务与恢复协议 |
+| `autonomy_mode` | `CASTORCODER_AUTONOMY` | `observe` | 推断工作的自主性：`off`、`observe`、`auto` |
+| `autonomy_scope` | `CASTORCODER_AUTONOMY_SCOPE` | `edit` | 工单默认范围 |
+| `autonomy_rules` | `CASTORCODER_AUTONOMY_RULES`（JSON） | `[]` | 书面自主性规则；inferred 工作必须匹配一条启用规则 |
+| `background_jobs` | `CASTORCODER_BACKGROUND_JOBS` | `true` | 启用 `background_job` |
+| `job_wait_seconds` | `CASTORCODER_JOB_WAIT_SECONDS` | `5` | `wait` 动作的上限（秒） |
+| `max_open_work` | `CASTORCODER_MAX_OPEN_WORK` | `8` | 最大开放工单数 |
+| `max_running_jobs` | `CASTORCODER_MAX_RUNNING_JOBS` | `4` | 最大并发后台任务数 |
+| `isolate_work` | `CASTORCODER_ISOLATE_WORK` | `true` | 派工时创建 Git worktree |
+| `worktree_prepare` | `CASTORCODER_WORKTREE_PREPARE` | 空 | 新建 worktree 后执行一次的准备命令 |
+| `auto_wake` | `CASTORCODER_AUTO_WAKE` | `false` | 后台任务完成后自动续航 |
+| `max_wakeups` | `CASTORCODER_MAX_WAKEUPS` | `2` | 自动续航次数上限（0–10） |
 | `request_timeout` | `CASTORCODER_REQUEST_TIMEOUT` | `300` | 单次请求超时（秒） |
 | `workspace` | `CASTORCODER_WORKSPACE` | `.` | 工作区根目录 |
 | `allow_outside_workspace` | `CASTORCODER_ALLOW_OUTSIDE_WORKSPACE` | `false` | 允许越界访问 |
@@ -902,6 +1025,7 @@ tool.started         tool.completed
 context.compressed   context.trimmed
 memory.gate          memory.retrieved    memory.written
 autorun.completed
+llm.empty            work.updated        job.completed
 ```
 
 事件包含 `run_id`、时间戳、类型与可序列化数据。`tool.completed` 携带成功状态、耗时和脱敏后的输出预览；`run.completed` 携带完整 `AgentStats` 与轮次回执。
@@ -935,6 +1059,7 @@ flowchart LR
     R --> I["代码索引 / search_code"]
     R --> M["长期记忆工具"]
     R --> P["MCP 工具适配"]
+    R --> H["SuperAgent 工单 / 后台任务"]
     A --> E["事件总线"]
     X --> E
     E --> J["JSONL 追踪 / 自定义观察器"]
@@ -954,6 +1079,7 @@ flowchart LR
 | `reasoning.py` | 中性思考级别与供应商参数翻译 |
 | `workspace.py` | 工作区根目录与路径安全 |
 | `session.py` | 原子会话保存、加载与旧格式迁移 |
+| `harness/` | SuperAgent 工单板、书面规则与 mandate、范围执行、worktree 派工、后台任务、outbox、审计账本、健康检查与恢复协议 |
 | `memory/` | 记忆存储、检索、写入、门控与 Markdown 镜像 |
 | `index/` | 分块、嵌入、SQLite FTS5/向量存储、RRF 检索 |
 | `graph/` | 波次图引擎与内置工作流 |
@@ -972,12 +1098,12 @@ flowchart LR
 
 ## 验证与实测
 
-### 当前工程验证（2026-11-12）
+### 当前工程验证（2026-11-16）
 
 | 检查项 | 结果 |
 |---|---|
-| 自动化测试 | **282 passed** |
-| 分支覆盖率 | **82%**（CI 门槛 80%） |
+| 自动化测试 | **340 passed** |
+| 分支覆盖率 | **81%**（CI 门槛 80%） |
 | 静态检查 | `ruff check` 通过 |
 | 编译检查 | `compileall` 通过 |
 | CI 矩阵 | Ubuntu / macOS / Windows × Python 3.10–3.13 |
@@ -1179,8 +1305,15 @@ castorcoder --max-cost 1.0 -p "…"
 - **检索评测规模有限**：样例仓库用于验证机制，不等同于大规模代码库基准。
 - **Graph 工作流是确定性的工程编排**：它不会替代模型自身的推理能力。
 - **驾驶舱面向本机调试**：默认只绑定 `127.0.0.1`，没有内置身份认证，不应直接暴露到公网。
+- **SuperAgent 不是第二套沙箱**：`scope` 现在会在工具执行器处拦截写文件、Shell、后台任务与派工，`read`/`edit` 有实际边界；但它仍不是操作系统级隔离，`permission_mode`、工作区路径检查与工具执行器才是硬边界。
+- **`edit` 的验证命令是白名单**：pytest、ruff、mypy、npm test 等可直接运行；项目自定义命令可能被拦截，需要切到 `execute` 范围。
+- **后台任务默认不中途自动唤醒**：结果通过 outbox 在下一轮可靠注入；显式开启 `--auto-wake` 后才有带上限（默认 2 次）的自动续航，不会无限续跑。
+- **同一工作区支持安全的多进程读写，但不是多主调度器**：工单板、outbox、jobs 使用 advisory 文件锁与原子替换；不要让两个实例同时派工同一工单。
+- **派工是同步的单 worker**：没有 worker slot 队列与并发上限；worktree 需要 Git，非 Git 工作区会明确退化为共享目录。
+- **没有外部 Source 接入**：用户回合、后台任务与恢复事件是本地 Trigger；不包含 GitHub / 飞书监听、Subscription 扇出与多租户准入表。
+- **没有提示词版本化 / override**：harness 段落是生成式的，策略版本可追踪，但没有团队提示词编辑器。
 
-后续可扩展方向包括：容器沙箱后端、流式工具执行、带 worktree 隔离的并行子 Agent、OpenTelemetry 导出，以及更大规模外部仓库评测。
+后续可扩展方向包括：容器沙箱后端、流式工具执行、worker slot 并发调度、后台任务完成自动续航、提示词版本化、OpenTelemetry 导出，以及更大规模外部仓库评测。
 
 ---
 
@@ -1189,6 +1322,8 @@ castorcoder --max-cost 1.0 -p "…"
 本项目是 **[he-yufeng/CastorCoder](https://github.com/he-yufeng/CastorCoder) 的改进版本**，由个人维护，不是上游官方仓库。改进内容包括工作区安全模型、权限策略、工具系统、上下文管理、代码索引与检索、长期记忆、可观测性、本地评测框架、发布门禁等工程化能力。
 
 原项目的精简 Python 实现与 Claude Code 架构分析文章可在上游仓库中查看；原作者署名与 MIT License 均予以保留。
+
+SuperAgent Harness 的概念来自 DeepSeek 开源的 `dsh-superagent` 研究原型（MIT）；本项目移植并本地化了工单、报告、注意力、书面自主性规则、mandate 再验证、范围执行、worktree 派工、后台任务、通知 outbox、审计账本与恢复协议等设计，不包含其 GitHub / 飞书集成代码。映射说明见 [`docs/SUPERAGENT_HARNESS.md`](docs/SUPERAGENT_HARNESS.md)。
 
 本项目采用 [MIT License](LICENSE)。你可以自由使用、修改和分发，但请保留版权声明与许可文本。
 

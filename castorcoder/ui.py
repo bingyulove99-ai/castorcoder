@@ -502,6 +502,23 @@ class _TerminalRenderer:
                 self._emit_tool_locked(name, args, success, duration, cached)
             self._set_status("Thinking", f"after {name}")
             self._resume()
+        elif kind == "work.updated":
+            line = Text("  * work ", style="magenta")
+            line.append(f"W{data.get('id')}", style="cyan")
+            line.append(f" [{data.get('stage')}] ", style="dim")
+            line.append(str(data.get("summary") or data.get("title") or ""))
+            with self._lock:
+                self._note_locked(line)
+            self._resume()
+        elif kind == "job.completed":
+            status = str(data.get("status") or "")
+            line = Text("  * job ", style="magenta")
+            line.append(str(data.get("job_id") or ""), style="cyan")
+            line.append(f" [{status}] ", style="green" if status == "completed" else "yellow")
+            line.append(str(data.get("command") or ""), style="dim")
+            with self._lock:
+                self._note_locked(line)
+            self._resume()
         elif kind == "llm.empty":
             if data.get("retry"):
                 line = Text("  ~ ", style="yellow")

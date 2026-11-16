@@ -34,9 +34,40 @@ def test_session_id_is_sanitized_and_write_is_atomic(tmp_path, monkeypatch):
     session_id = save_session([], "model", "../Research Notes!", metadata={"rounds": 2})
     assert session_id == "Research-Notes"
     data = json.loads((current / "Research-Notes.json").read_text(encoding="utf-8"))
-    assert data["schema_version"] == 2
+    assert data["schema_version"] == 3
     assert data["metadata"] == {"rounds": 2}
     assert not list(current.glob("*.tmp"))
+
+
+def test_tree_is_persisted_with_the_current_branch(tmp_path, monkeypatch):
+    from castorcoder.session import load_session_data
+    from castorcoder.session_tree import SessionTree
+
+    _isolate_sessions(monkeypatch, tmp_path)
+    tree = SessionTree()
+    tree.record_turn([
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": "first answer"},
+    ])
+    tree.record_turn([
+        {"role": "user", "content": "two"},
+        {"role": "assistant", "content": "second answer"},
+    ])
+    session_id = save_session(
+        tree.messages_for(tree.current),
+        "model",
+        "branched",
+        tree=tree.to_dict(),
+    )
+
+    data = load_session_data(session_id)
+    restored = SessionTree.from_dict(data["tree"])
+    assert restored.current == "t2"
+    assert restored.messages_for(restored.current) == data["messages"]
+    assert restored.rewind("t1") == [
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": "first answer"},
+    ]
 
 
 def test_schema_v1_session_can_be_loaded(tmp_path, monkeypatch):

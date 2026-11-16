@@ -21,6 +21,8 @@ build/
 .castorcoder/config.toml
 .castorcoder/traces/
 .castorcoder/sessions/
+.castorcoder/superagent/
+.castorcoder/history
 .castorcoder/*.db
 .castorcoder/*.db-wal
 .castorcoder/*.db-shm

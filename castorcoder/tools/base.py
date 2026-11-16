@@ -23,6 +23,8 @@ class Tool(ABC):
     parameters: dict  # JSON Schema for the function args
     risk: str = "read"  # read | write | execute | delegate
     parallel_safe: bool = True
+    # Read-only tools are cached per run; stateful controllers opt out.
+    cacheable: bool = True
     timeout_s: float | None = None
 
     @abstractmethod

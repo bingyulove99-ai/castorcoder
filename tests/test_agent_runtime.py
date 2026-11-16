@@ -330,3 +330,39 @@ def test_empty_reply_stops_with_visible_explanation(tmp_path):
     assert "returned no content" in result.output
     assert agent.messages[-1]["role"] == "assistant"
     assert agent.messages[-1]["content"] == result.output
+
+
+def test_agent_turns_form_a_tree_and_rewind_creates_a_branch(tmp_path):
+    llm = ScriptedLLM([
+        LLMResponse(content="answer 1"),
+        LLMResponse(content="answer 2"),
+        LLMResponse(content="answer 2b"),
+        LLMResponse(content="answer 3b"),
+    ])
+    agent = Agent(llm, tools=[EchoTool()], workspace=tmp_path)
+    agent.run("question 1")
+    agent.run("question 2")
+
+    tree = agent.session_tree
+    assert tree.current == "t2"
+    assert tree.messages_for("t2")[-1]["content"] == "answer 2"
+    assert agent.status()["turns"]["nodes"] == 2
+
+    agent.rewind("t1")
+    assert agent.messages == [
+        {"role": "user", "content": "question 1"},
+        {"role": "assistant", "content": "answer 1"},
+    ]
+
+    agent.run("question 2b")
+    assert tree.current == "t3"
+    assert tree.current_node.parent == "t1"
+    # The original answer 2 is still reachable on its own branch.
+    assert tree.messages_for("t2")[-1]["content"] == "answer 2"
+    assert tree.messages_for("t3")[-1]["content"] == "answer 2b"
+
+    agent.rewind("t2")
+    assert agent.messages[-1]["content"] == "answer 2"
+    agent.run("question 3")
+    assert tree.current_node.parent == "t2"
+    assert tree.messages_for(tree.current)[-1]["content"] == "answer 3b"

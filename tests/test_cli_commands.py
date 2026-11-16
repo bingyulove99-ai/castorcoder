@@ -159,8 +159,14 @@ def test_auto_save_binds_workspace_and_marks_latest(tmp_path, monkeypatch):
     config = Config(workspace=str(tmp_path))
     observed = {}
 
-    def fake_save(messages, model, session_id=None, metadata=None):
-        observed.update(messages=messages, model=model, session_id=session_id, metadata=metadata)
+    def fake_save(messages, model, session_id=None, metadata=None, tree=None):
+        observed.update(
+            messages=messages,
+            model=model,
+            session_id=session_id,
+            metadata=metadata,
+            tree=tree,
+        )
         return session_id or "generated"
 
     monkeypatch.setattr(cli, "save_session", fake_save)
@@ -393,3 +399,260 @@ def test_dashboard_command_reuses_the_background_cockpit(tmp_path, capsys, monke
         monkeypatch.setitem(cli._DASHBOARD, "url", "")
         assert cli._handle_command("/dashboard", agent, config, None)
         assert "could not bind" in capsys.readouterr().out
+
+
+def test_transcript_replays_full_messages_without_truncation(tmp_path, monkeypatch):
+    import io
+
+    from rich.console import Console
+
+    stream = io.StringIO()
+    monkeypatch.setattr(
+        cli, "console",
+        Console(file=stream, width=200, force_terminal=False, color_system=None),
+    )
+    agent = _agent(tmp_path)
+    long_text = "begin " + ("detail " * 60) + "END-MARKER"
+    agent.messages = [
+        {"role": "user", "content": long_text},
+        {"role": "assistant", "content": "Working on it."},
+        {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "c1", "type": "function",
+            "function": {"name": "read_file", "arguments": '{"file_path": "app.py"}'},
+        }]},
+        {"role": "tool", "tool_call_id": "c1", "content": "tool output preview"},
+    ]
+
+    cli._print_transcript(agent)
+    output = stream.getvalue()
+
+    assert "END-MARKER" in output
+    assert "Working on it." in output
+    assert "-> read_file" in output
+    assert "<- read_file: tool output preview" in output
+    assert "Last messages" not in output
+
+
+def test_transcript_can_limit_to_recent_turns(tmp_path, monkeypatch):
+    import io
+
+    from rich.console import Console
+
+    stream = io.StringIO()
+    monkeypatch.setattr(
+        cli, "console",
+        Console(file=stream, width=120, force_terminal=False, color_system=None),
+    )
+    agent = _agent(tmp_path)
+    agent.messages = [
+        {"role": "user", "content": "first question"},
+        {"role": "assistant", "content": "first answer"},
+        {"role": "user", "content": "second question"},
+        {"role": "assistant", "content": "second answer"},
+    ]
+    cli._print_transcript(agent, turns=1)
+    output = stream.getvalue()
+    assert "second question" in output
+    assert "first question" not in output
+
+
+def test_work_and_jobs_commands(tmp_path, monkeypatch):
+    import io
+    import sys
+
+    from rich.console import Console
+
+    stream = io.StringIO()
+    monkeypatch.setattr(
+        cli, "console",
+        Console(file=stream, width=160, force_terminal=False, color_system=None),
+    )
+    agent = Agent(ScriptedLLM([]), workspace=tmp_path, superagent=True)
+    config = Config(workspace=str(tmp_path))
+
+    board = agent.work_board
+    item = board.create("Ship parser", scope="edit")
+    board.report(item["id"], "ready", "implemented", tests="pytest -q")
+    board.ask(item["id"], "Keep compatibility?", ["yes", "no"])
+    assert cli._handle_command("/work", agent, config, None)
+    output = stream.getvalue()
+    assert "W1" in output and "awaiting answer" in output
+    assert "Keep compatibility?" in output
+
+    assert cli._handle_command("/work answer 1 yes", agent, config, None)
+    assert board.get(1)["attention"]["status"] == "answered"
+    stream.seek(0)
+    stream.truncate(0)
+
+    assert cli._handle_command("/work show 1", agent, config, None)
+    assert "objective" in stream.getvalue() or "W1" in stream.getvalue()
+    stream.seek(0)
+    stream.truncate(0)
+
+    assert cli._handle_command("/jobs", agent, config, None)
+    assert "No background jobs." in stream.getvalue()
+    job = agent.job_manager.start(
+        "echo cli-job",
+        argv=[sys.executable, "-c", "print('cli-job-marker')"],
+        encoding="utf-8",
+    )
+    agent.job_manager.wait(job.id, timeout=20)
+    stream.seek(0)
+    stream.truncate(0)
+    assert cli._handle_command("/jobs output job-1", agent, config, None)
+    assert "cli-job-marker" in stream.getvalue()
+
+
+def test_resume_can_defer_banner_and_transcript_until_after_startup(tmp_path, monkeypatch, capsys):
+    agent, config = _resume_fixture(tmp_path, monkeypatch)
+    assert cli._restore_session(
+        agent, config, "session_new", defer_display=True
+    )
+    output = capsys.readouterr().out
+    assert "Resumed" not in output
+
+    deferred = getattr(agent, "_deferred_resume", None)
+    assert callable(deferred)
+    deferred()
+    output = capsys.readouterr().out
+    assert "Resumed" in output
+    assert "new question" in output
+
+
+def test_cli_work_rules_decisions_autonomy_and_health(tmp_path, capsys):
+    agent = Agent(
+        ScriptedLLM([]),
+        workspace=tmp_path,
+        superagent=True,
+        background_jobs=False,
+        isolate_work=False,
+        autonomy_mode="auto",
+        autonomy_rules=[{
+            "id": "cleanup",
+            "title": "Routine cleanup",
+            "instruction": "Remove dead code",
+            "scope": "edit",
+            "keywords": ["cleanup"],
+        }],
+    )
+    config = Config(workspace=str(tmp_path))
+    tool = next(item for item in agent.tools if item.name == "work_item")
+    assert "open" in tool.execute(
+        "create", title="Proactive cleanup", strength="inferred"
+    )
+
+    assert cli._handle_command("/work rules", agent, config, None)
+    assert "cleanup" in capsys.readouterr().out
+
+    assert cli._handle_command("/work decisions", agent, config, None)
+    assert "matched cleanup" in capsys.readouterr().out
+
+    assert cli._handle_command("/work activate 1", agent, config, None)
+    assert agent.active_work_id == 1
+    assert "Active mandate" in capsys.readouterr().out
+
+    assert cli._handle_command("/autonomy", agent, config, None)
+    assert "auto" in capsys.readouterr().out
+    assert cli._handle_command("/autonomy observe", agent, config, None)
+    assert agent.harness_policy.mode == "observe"
+    assert "Autonomy mode" in capsys.readouterr().out
+
+    assert cli._handle_command("/health", agent, config, None)
+    out = capsys.readouterr().out
+    assert "work-board" in out and "autonomy" in out
+
+    assert cli._handle_command("/work assignments 1", agent, config, None)
+    assert "No assignments" in capsys.readouterr().out
+
+
+def _branch_agent(tmp_path):
+    from castorcoder.session_tree import SessionTree
+
+    agent = _agent(tmp_path)
+    tree = SessionTree()
+    tree.record_turn([
+        {"role": "user", "content": "question one"},
+        {"role": "assistant", "content": "answer one"},
+    ])
+    tree.record_turn([
+        {"role": "user", "content": "question two"},
+        {"role": "assistant", "content": "answer two"},
+    ])
+    agent.session_tree = tree
+    agent.messages = tree.messages_for(tree.current)
+    return agent, tree
+
+
+def test_tree_and_rewind_commands(tmp_path, capsys):
+    agent, tree = _branch_agent(tmp_path)
+    config = Config(workspace=str(tmp_path))
+
+    assert cli._handle_command("/tree", agent, config, None)
+    out = capsys.readouterr().out
+    assert "t1" in out and "t2" in out
+    assert "question two" in out
+
+    assert cli._handle_command("/rewind 1", agent, config, None)
+    out = capsys.readouterr().out
+    assert "Rewound" in out
+    assert "restored conversation" in out
+    assert agent.messages == [
+        {"role": "user", "content": "question one"},
+        {"role": "assistant", "content": "answer one"},
+    ]
+    assert tree.current == "t1"
+
+    # The old continuation is still a node, so it can be selected again.
+    assert cli._handle_command("/rewind t2", agent, config, None)
+    assert agent.messages[-1]["content"] == "answer two"
+    assert tree.current == "t2"
+
+
+def test_rewind_rejects_unknown_and_current_turns(tmp_path, capsys):
+    agent, tree = _branch_agent(tmp_path)
+    config = Config(workspace=str(tmp_path))
+
+    assert cli._handle_command("/rewind nope", agent, config, None)
+    assert "Unknown turn" in capsys.readouterr().out
+    assert cli._handle_command("/rewind t2", agent, config, None)
+    assert "Already at turn" in capsys.readouterr().out
+
+
+def test_rewind_picker_selects_a_turn(monkeypatch, tmp_path):
+    agent, tree = _branch_agent(tmp_path)
+    config = Config(workspace=str(tmp_path))
+    seen = {}
+
+    def fake_pick(rows, **kwargs):
+        seen["ids"] = [row["id"] for row in rows]
+        return rows[0]
+
+    monkeypatch.setattr(cli, "pick_tree_node", fake_pick)
+    assert cli._handle_command("/rewind", agent, config, None)
+
+    assert seen["ids"] == ["t1", "t2"]
+    assert tree.current == "t1"
+
+
+def test_tree_for_session_uses_the_flat_messages_after_compaction():
+    from castorcoder.session_tree import SessionTree
+
+    tree = SessionTree()
+    tree.record_turn([
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": "first"},
+    ])
+    tree.record_turn([
+        {"role": "user", "content": "two"},
+        {"role": "assistant", "content": "second"},
+    ])
+    compacted = [
+        {"role": "assistant", "content": "summary of one and two"},
+    ]
+
+    restored = cli._tree_for_session({"tree": tree.to_dict()}, compacted)
+
+    assert restored.current == "t2"
+    assert restored.messages_for(restored.current) == compacted
+    # The earlier turn is still reachable with its original detail.
+    assert restored.rewind("t1")[1]["content"] == "first"

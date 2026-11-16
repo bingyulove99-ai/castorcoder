@@ -65,7 +65,7 @@ def test_doctor_reports_tools_and_skills(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("CASTORCODER_API_KEY", "test-key")
     assert cli.main(["--doctor", "--workspace", str(tmp_path)]) == 0
     output = capsys.readouterr().out
-    assert "Tools: 16" in output
+    assert "Tools: 18" in output
     assert "Skills: 1" in output
     assert "Code index: enabled" in output
 

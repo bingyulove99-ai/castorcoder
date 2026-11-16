@@ -211,3 +211,95 @@ def test_dashboard_trace_and_usage_summaries(tmp_path: Path, monkeypatch):
     code, _, body = simulate_get(TestHandler, "/api/status")
     status = json.loads(body.decode("utf-8"))
     assert status["model"] == "test-model"
+
+
+def test_dashboard_exposes_work_and_jobs(tmp_path: Path):
+    from castorcoder.harness.board import WorkBoard
+
+    board = WorkBoard(tmp_path)
+    item = board.create("Ship parser", objective="parse config", scope="edit")
+    board.report(item["id"], "ready", "implemented", tests="pytest -q")
+
+    class TestHandler(DashboardHandler):
+        server_root = tmp_path
+        workspace_root = tmp_path
+
+    code, _, body = simulate_get(TestHandler, "/api/work")
+    assert code == 200
+    data = json.loads(body.decode("utf-8"))
+    assert data["items"][0]["title"] == "Ship parser"
+    assert data["items"][0]["stage"] == "awaiting_review"
+    assert data["summary"]["needs_person"] == 1
+
+    code, _, body = simulate_get(TestHandler, "/api/jobs")
+    assert code == 200
+    jobs = json.loads(body.decode("utf-8"))
+    assert jobs["running"] == 0
+
+    code, _, body = simulate_get(TestHandler, "/api/status")
+    status = json.loads(body.decode("utf-8"))
+    assert status["work"]["needs_person"] == 1
+
+
+def simulate_post(handler_cls, path: str, payload: dict) -> tuple[int, dict[str, str], bytes]:
+    body = json.dumps(payload).encode("utf-8")
+    raw_request = (
+        f"POST {path} HTTP/1.1\r\nHost: localhost\r\n"
+        f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+    ).encode() + body
+    sock = DummySocket(raw_request)
+    handler_cls(sock, ("127.0.0.1", 12345), MagicMock())
+    output = sock.wfile.getvalue()
+    header_part, _, response_body = output.partition(b"\r\n\r\n")
+    lines = header_part.decode("utf-8", errors="ignore").split("\r\n")
+    status_code = int(lines[0].split()[1])
+    headers = {}
+    for line in lines[1:]:
+        if ":" in line:
+            key, value = line.split(":", 1)
+            headers[key.strip().lower()] = value.strip()
+    return status_code, headers, response_body
+
+
+def test_dashboard_work_actions_health_and_decisions(tmp_path: Path):
+    from castorcoder.harness.board import WorkBoard
+
+    board = WorkBoard(tmp_path)
+    proposed = board.create("Proposal", proposed=True, strength="explicit")
+    asked = board.create("Needs answer")
+    board.ask(asked["id"], "Which API?")
+
+    class TestHandler(DashboardHandler):
+        server_root = tmp_path
+        workspace_root = tmp_path
+
+    code, _, body = simulate_post(
+        TestHandler, f"/api/work/{proposed['id']}/accept", {}
+    )
+    assert code == 200
+    assert json.loads(body.decode("utf-8"))["item"]["status"] == "open"
+
+    code, _, body = simulate_post(
+        TestHandler, f"/api/work/{asked['id']}/answer", {"answer": "JSON"}
+    )
+    assert code == 200
+    assert json.loads(body.decode("utf-8"))["item"]["attention"]["status"] == "answered"
+
+    code, _, body = simulate_post(
+        TestHandler, f"/api/work/{asked['id']}/stop", {"reason": "cancelled"}
+    )
+    assert code == 200
+    assert json.loads(body.decode("utf-8"))["item"]["status"] == "stopped"
+
+    code, _, body = simulate_get(TestHandler, "/api/health")
+    assert code == 200
+    assert "checks" in json.loads(body.decode("utf-8"))
+
+    code, _, body = simulate_get(TestHandler, "/api/decisions")
+    assert code == 200
+    assert "decisions" in json.loads(body.decode("utf-8"))
+
+    code, _, body = simulate_post(TestHandler, "/api/work/999/accept", {})
+    assert code == 400
+    code, _, body = simulate_post(TestHandler, "/api/jobs/job-999/kill", {})
+    assert code == 404

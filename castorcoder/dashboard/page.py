@@ -471,6 +471,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <p id="page-sub">工作区运行状态、记忆与用量一览</p>
       </div>
       <div class="top-actions">
+        <span class="chip ok" id="top-health" title="SuperAgent 健康状态">检查中…</span>
         <span class="ws-chip" id="top-workspace" title="当前工作区">读取中…</span>
         <button class="btn ghost" onclick="refreshCurrent()">
           <svg class="ico"><use href="#i-refresh"/></svg>刷新
@@ -518,6 +519,32 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <div class="stat-value" id="stat-spend">-</div>
             <div class="stat-sub">usage.jsonl 估算值</div>
           </article>
+          <article class="stat" style="--tint:#e879f9">
+            <div class="stat-head"><span class="stat-label">待人工决定</span>
+              <span class="stat-ico"><svg class="ico"><use href="#i-activity"/></svg></span></div>
+            <div class="stat-value" id="stat-work">-</div>
+            <div class="stat-sub">SuperAgent 工单</div>
+          </article>
+          <article class="stat" style="--tint:#22d3ee">
+            <div class="stat-head"><span class="stat-label">后台任务</span>
+              <span class="stat-ico"><svg class="ico"><use href="#i-cpu"/></svg></span></div>
+            <div class="stat-value" id="stat-jobs">-</div>
+            <div class="stat-sub">background_job 运行中</div>
+          </article>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>SuperAgent 工单</h3>
+            <span class="chip neutral" id="work-count">0</span>
+          </div>
+          <p class="hint">阶段由最近一次报告推导；awaiting / blocked / failed 的工单排在最前。</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>ID</th><th>阶段</th><th>标题</th><th>最近报告</th><th>范围</th><th>操作</th></tr></thead>
+              <tbody id="work-list"><tr><td colspan="6"><div class="empty">正在读取工单…</div></td></tr></tbody>
+            </table>
+          </div>
         </div>
 
         <div class="card">
@@ -777,6 +804,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     if (!res.ok) throw new Error('HTTP ' + res.status);
     return res.json();
   }
+  async function postJSON(url, payload) {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {})
+    });
+    let data = {};
+    try { data = await res.json(); } catch (err) {}
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    return data;
+  }
   function errorRow(colspan, err) {
     return '<tr><td colspan="' + colspan + '"><div class="error-text">读取失败：' + esc(err.message || err) + '</div></td></tr>';
   }
@@ -822,9 +860,98 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('stat-traces').textContent = fmtNum(data.trace_count);
       document.getElementById('stat-sessions').textContent = fmtNum(data.session_count);
       document.getElementById('stat-spend').textContent = fmtCost(data.spend_usd);
+      document.getElementById('stat-work').textContent = fmtNum((data.work || {}).needs_person);
+      document.getElementById('stat-jobs').textContent = fmtNum((data.jobs || {}).running);
+      const health = data.health || {};
+      const healthChip = document.getElementById('top-health');
+      const healthState = health.status || 'ok';
+      healthChip.textContent = healthState === 'ok' ? '健康'
+        : healthState === 'attention' ? '需关注' : '异常';
+      healthChip.className = 'chip ' + (
+        healthState === 'ok' ? 'ok' : healthState === 'attention' ? 'warn' : 'crit'
+      );
+      healthChip.title = (health.checks || [])
+        .map(check => check.name + ': ' + check.status + ' — ' + check.detail)
+        .join('\n');
       document.getElementById('version-badge').textContent = 'v' + (data.version || '-');
+      loadWork();
     } catch (err) {
       document.getElementById('stat-model').textContent = '读取失败';
+    }
+  }
+
+  async function loadWork() {
+    const tbody = document.getElementById('work-list');
+    try {
+      const data = await getJSON('/api/work');
+      const items = data.items || [];
+      document.getElementById('work-count').textContent = fmtNum(items.length) + ' 项';
+      if (!items.length) {
+        tbody.innerHTML = emptyRow(6, '还没有工单。让 Agent 处理一个多步骤任务后，这里会出现阶段与报告。');
+        return;
+      }
+      const labels = {
+        awaiting_answer: '待回答', awaiting_review: '待复核', blocked: '受阻',
+        failed: '失败', interrupted: '重启中断', working: '进行中', queued: '排队中',
+        idle: '等待输入', observed: '已观察', done: '完成', stopped: '已停止'
+      };
+      const classes = {
+        awaiting_answer: 'warn', awaiting_review: 'warn', blocked: 'crit',
+        failed: 'crit', interrupted: 'warn', working: 'llm', queued: 'neutral',
+        idle: 'neutral', observed: 'neutral', done: 'ok', stopped: 'neutral'
+      };
+      tbody.innerHTML = items.slice(0, 12).map(item => {
+        const reports = item.reports || [];
+        const latest = reports.length ? reports[reports.length - 1].summary : '';
+        const attention = item.attention;
+        const text = attention && attention.status === 'pending'
+          ? 'Q: ' + attention.question : latest;
+        const stage = item.stage || 'queued';
+        const actions = [];
+        if (item.status === 'proposed') {
+          actions.push(`<button class="btn small" onclick="workAction(${item.id},'accept')">接受</button>`);
+        }
+        if (attention && attention.status === 'pending') {
+          actions.push(`<button class="btn small" onclick="answerWork(${item.id})">回答</button>`);
+        }
+        if (item.status === 'open') {
+          actions.push(`<button class="btn small ghost" onclick="workAction(${item.id},'complete')">完成</button>`);
+          actions.push(`<button class="btn small ghost" onclick="workAction(${item.id},'stop')">停止</button>`);
+        }
+        return `<tr>
+          <td><code>W${esc(item.id)}</code></td>
+          <td><span class="chip ${classes[stage] || 'neutral'}">${esc(labels[stage] || stage)}</span></td>
+          <td>${esc(item.title || '')}</td>
+          <td class="muted">${esc(text || '')}</td>
+          <td class="muted">${esc(item.scope || '')}</td>
+          <td>${actions.join(' ') || '<span class="muted">—</span>'}</td>
+        </tr>`;
+      }).join('');
+    } catch (err) {
+      tbody.innerHTML = emptyRow(6, '读取工单失败。');
+    }
+  }
+
+  async function workAction(id, action) {
+    try {
+      const payload = action === 'stop' ? { reason: 'stopped from the dashboard' } : {};
+      await postJSON(`/api/work/${id}/${action}`, payload);
+      await loadWork();
+      await loadStatus();
+    } catch (err) {
+      alert('操作失败：' + (err.message || err));
+    }
+  }
+
+  async function answerWork(id) {
+    const answer = prompt('回答 W' + id + ' 的问题：');
+    if (!answer) return;
+    try {
+      await postJSON(`/api/work/${id}/answer`, { answer });
+      await loadWork();
+      await loadStatus();
+    } catch (err) {
+      alert('回答失败：' + (err.message || err));
     }
   }
 

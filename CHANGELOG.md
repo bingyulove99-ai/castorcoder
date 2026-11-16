@@ -4,6 +4,42 @@
 
 ## 未发布
 
+- 会话支持树式回退与分支：
+  - 新增 `castorcoder/session_tree.py`：每个已完成轮次是一个节点，只保存该轮新增的消息；
+    从根到当前节点的路径重建完整上下文，避免分支重复存储整段历史。
+  - 新增 `/tree` 查看轮次树、分支和当前位置；`/rewind`（方向键选择）或
+    `/rewind <编号|节点ID>` 回到任意一轮。回退后旧的第 2、3 轮仍保留为分支，继续提问会从
+    选中节点长出新的兄弟分支，之后可再次切回旧分支。
+  - 回退或切换节点后，终端完整重放该分支的对话，界面与所选节点一致。
+  - 会话文件升级为 schema 3，新增可选 `tree` 字段；schema 1/2 的平铺会话在加载时自动合成
+    线性轮次树，仍可逐轮回退。
+  - `/compact` 会把当前轮次改写为压缩后的完整快照，并先物化旧分支，避免压缩污染历史分支。
+- SuperAgent Harness 完成第二轮扩展，向 `dsh-superagent` 的完整工作模型靠拢：
+  - **书面自主性规则**：新增 `autonomy_rules`；`auto` 模式不再放行任意推断工作，必须匹配一条
+    已启用、范围覆盖、关键词匹配的规则；默认模式改为 `observe`。新增 `/work rules`、
+    `/autonomy [off|observe|auto]` 与配置校验。
+  - **决策与触发账本**：新增 `.castorcoder/superagent/ledger.jsonl`，记录 trigger、decision、
+    work、dispatch、recovery；新增 `/work decisions`、`/work triggers` 与 `/api/decisions`。
+  - **mandate 再验证**：恢复会话时撤销不再满足当前策略的 inferred 授权，状态变为
+    `stopped`/`mandate_revoked`，并写入恢复说明与账本。
+  - **范围执行**：激活工单后由工具执行器强制 `read`/`edit`/`execute`/`full`；`read` 拦截写文件
+    与 Shell，`edit` 只允许白名单验证命令，`execute` 才允许长命令与后台任务。
+  - **隔离派工**：新增 `work_item action=dispatch`、`/work dispatch`、`WorktreeManager` 与
+    `worker_report`。Git 仓库为工单创建独立 worktree/分支，派工记录 assignment、workspace、
+    branch 与结果；非 Git 工作区会明确退化为共享目录。新增 `/work assignments`、
+    `/work cleanup`、`--no-isolate`、`--worktree-prepare`。
+  - **可靠通知 outbox**：后台任务与恢复通知先入队，模型成功看到后才确认；失败或取消会放回
+    队列，进程崩溃不会丢结果。新增 `.castorcoder/superagent/outbox.json`、跨进程文件锁与
+    原子 JSON 写入。
+  - **可选自动续航**：新增 `auto_wake`（默认关闭）与 `max_wakeups`（默认 2）；开启后当前回合
+    结束会针对已完成的后台任务继续最多 N 次，使用 `[harness wake]` 合成触发并在账本中记录
+    `source=wake`。
+  - **健康检查**：新增 `/health`、`GET /api/health`，汇总工单、任务、outbox、账本、worktree
+    与自主性规则状态。
+  - **驾驶舱操作**：工单表新增接受、回答、完成、停止按钮；新增 `POST /api/work/<id>/...` 与
+    `POST /api/jobs/<id>/kill`。
+  - **配置与限制**：新增 `max_open_work`、`max_running_jobs`、`isolate_work`、
+    `worktree_prepare` 及环境变量；工单板升级为 version 2，保留 assignments 与 isolation 字段。
 - 新增 `use_project_config`（TOML）与 `CASTORCODER_USE_PROJECT_CONFIG`（环境变量）。全局
   `~/.castorcoder/config.toml` 可将其设为 `false`，让模型、API Key、Base URL 只保留在一份
   配置中，从任意工作目录启动都不再读取项目级配置。
@@ -56,12 +92,32 @@
   上下文的布局，窄终端自动退化为单列。
 - 交互输入改用带边框的 prompt：每轮输入显示在独立方框内，提交后边框保留在回滚区，作为不同
   对话之间的分隔；多行输入时方框自动扩展。
+- 新增 **SuperAgent Harness**（参考 DeepSeek `dsh-superagent` 原型）：`work_item` 工单、
+  mandate 范围、`progress/waiting/ready/blocked/failed/dropped` 报告、单问题注意力、
+  `off/observe/auto` 自主性门禁、持久化工单板与阶段推导。
+- 新增 `background_job`：长命令异步执行并持久化日志、PID、退出码；结果在下一轮自动注入，
+  不再需要轮询；重启后未接管的进程标记为 `interrupted`。
+- 新增恢复协议：`-c` / `-r` / `/resume` 会标记被中断的工单，并在下一轮系统提示中要求先检查
+  工作区、Git 状态与后台任务，避免重复外部动作。
+- 新增 `/work`（list / show / new / accept / answer / stop / complete）、`/jobs`
+  （list / output / wait / kill）与 `/transcript [N]` 命令；启动面板显示工单与后台任务概况。
+- 驾驶舱新增“待人工决定”“后台任务”统计、SuperAgent 工单表，以及 `/api/work`、`/api/jobs`
+  接口。
+- 恢复会话改为**完整重放历史**：此前只显示最近 4 条且每条截断到 140 字符；现在按 Markdown
+  渲染全部用户/助手消息，工具调用以紧凑回执呈现，`/transcript` 可随时重放。
+- 新增配置 `superagent`、`autonomy_mode`、`autonomy_scope`、`background_jobs`、
+  `job_wait_seconds` 及对应环境变量与 `--no-superagent`、`--autonomy`、`--work-scope`、
+  `--no-background-jobs` 参数。
+- 新增 `docs/SUPERAGENT_HARNESS.md`，说明与 `dsh-superagent` 的概念映射、阶段表、工具契约、
+  恢复协议与当前边界。
 - 项目文档统一为简体中文：`README.md`、`CHANGELOG.md`、`docs/ARCHITECTURE.md`、
   `docs/EVALS.md`、`docs/BENCHMARK.md` 与数据集说明全部改写为中文；命令、代码、路径与指标名
   保持原样。
-- 测试：282 项通过，分支覆盖率 82%。新增覆盖方向键选择器、编号恢复、Markdown 块渲染与输出
+- 测试：340 项通过，分支覆盖率 81%。新增覆盖方向键选择器、编号恢复、Markdown 块渲染与输出
   间距、轮次上限、后台驾驶舱命令、显式压缩、命令归一化、思考强度映射与降级、Graph 子命令
-  与门禁参数、空回复重试与品牌渲染，以及驾驶舱的追踪/用量摘要。
+  与门禁参数、空回复重试、品牌渲染、工单阶段/持久化/自主性规则、mandate 再验证、范围拦截、
+  worktree 派工、worker 报告、通知 outbox 的 claim/ack/release、后台任务生命周期、恢复协议、
+  健康检查，以及驾驶舱的追踪/用量/工单操作/决策摘要。
 
 ## 1.3.0 — 更快的循环、可见的工作、可恢复的会话
 

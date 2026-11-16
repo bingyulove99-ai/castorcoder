@@ -111,6 +111,18 @@ class Config:
     max_consecutive_failures: int = 6
     web_tools: bool = True
     ask_user: bool = True
+    superagent: bool = True
+    autonomy_mode: str = "observe"
+    autonomy_scope: str = "edit"
+    autonomy_rules: list[dict[str, Any]] = field(default_factory=list)
+    background_jobs: bool = True
+    job_wait_seconds: int = 5
+    max_open_work: int = 8
+    max_running_jobs: int = 4
+    isolate_work: bool = True
+    worktree_prepare: str = ""
+    auto_wake: bool = False
+    max_wakeups: int = 2
     request_timeout: float = 300.0
     workspace: str = "."
     allow_outside_workspace: bool = False
@@ -249,6 +261,8 @@ class Config:
             ("trim_tool_outputs", "CASTORCODER_TRIM_TOOL_OUTPUTS"),
             ("web_tools", "CASTORCODER_WEB_TOOLS"),
             ("ask_user", "CASTORCODER_ASK_USER"),
+            ("superagent", "CASTORCODER_SUPERAGENT"),
+            ("background_jobs", "CASTORCODER_BACKGROUND_JOBS"),
             ("use_project_config", "CASTORCODER_USE_PROJECT_CONFIG"),
         ):
             value = _env(env_name)
@@ -264,6 +278,47 @@ class Config:
         config.reasoning_effort = (
             _env("CASTORCODER_REASONING_EFFORT", default=config.reasoning_effort)
             or config.reasoning_effort
+        )
+        config.autonomy_mode = (
+            _env("CASTORCODER_AUTONOMY", default=config.autonomy_mode)
+            or config.autonomy_mode
+        )
+        config.autonomy_scope = (
+            _env("CASTORCODER_AUTONOMY_SCOPE", default=config.autonomy_scope)
+            or config.autonomy_scope
+        )
+        config.job_wait_seconds = int(
+            _env("CASTORCODER_JOB_WAIT_SECONDS", default=str(config.job_wait_seconds))
+        )
+        raw_rules = _env("CASTORCODER_AUTONOMY_RULES")
+        if raw_rules:
+            import json as _json
+
+            try:
+                parsed_rules = _json.loads(raw_rules)
+            except ValueError as exc:
+                raise ValueError(f"CASTORCODER_AUTONOMY_RULES is not valid JSON: {exc}") from exc
+            if not isinstance(parsed_rules, list):
+                raise ValueError("CASTORCODER_AUTONOMY_RULES must be a JSON list")
+            config.autonomy_rules = parsed_rules
+        isolate = _env("CASTORCODER_ISOLATE_WORK")
+        if isolate is not None:
+            config.isolate_work = _as_bool(isolate)
+        config.max_open_work = int(
+            _env("CASTORCODER_MAX_OPEN_WORK", default=str(config.max_open_work))
+        )
+        config.max_running_jobs = int(
+            _env("CASTORCODER_MAX_RUNNING_JOBS", default=str(config.max_running_jobs))
+        )
+        config.worktree_prepare = (
+            _env("CASTORCODER_WORKTREE_PREPARE", default=config.worktree_prepare)
+            or config.worktree_prepare
+        )
+        auto_wake = _env("CASTORCODER_AUTO_WAKE")
+        if auto_wake is not None:
+            config.auto_wake = _as_bool(auto_wake)
+        config.max_wakeups = int(
+            _env("CASTORCODER_MAX_WAKEUPS", default=str(config.max_wakeups))
         )
         config.trim_long_chars = int(
             _env("CASTORCODER_TRIM_LONG_CHARS", default=str(config.trim_long_chars))
@@ -322,6 +377,21 @@ class Config:
             raise ValueError("request_timeout must be positive")
         if not self.embedding_model.strip():
             raise ValueError("embedding_model must not be empty")
+        if self.autonomy_mode not in {"off", "observe", "auto"}:
+            raise ValueError("autonomy_mode must be off, observe, or auto")
+        if self.autonomy_scope not in {"read", "edit", "execute", "full"}:
+            raise ValueError("autonomy_scope must be read, edit, execute, or full")
+        if not 1 <= self.job_wait_seconds <= 300:
+            raise ValueError("job_wait_seconds must be between 1 and 300")
+        if not 1 <= self.max_open_work <= 100:
+            raise ValueError("max_open_work must be between 1 and 100")
+        if not 1 <= self.max_running_jobs <= 64:
+            raise ValueError("max_running_jobs must be between 1 and 64")
+        if not 0 <= self.max_wakeups <= 10:
+            raise ValueError("max_wakeups must be between 0 and 10")
+        from .harness.rules import parse_rules
+
+        parse_rules(self.autonomy_rules)
         if not isinstance(self.mcp_servers, dict):
             raise ValueError("mcp_servers must be a table of server configurations")
         for name, server in self.mcp_servers.items():

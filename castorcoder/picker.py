@@ -324,6 +324,72 @@ def pick_effort(
     return levels[index] if index is not None else None
 
 
+def pick_tree_node(
+    rows: Sequence[dict],
+    *,
+    console: Console | None = None,
+    title: str = "Rewind conversation",
+) -> dict | None:
+    """Pick a turn from ``SessionTree.display_rows()``; ``None`` cancels."""
+
+    rows = list(rows)
+    if not rows or not sys.stdin.isatty():
+        return None
+    entries: list[tuple[str, str]] = []
+    initial = 0
+    for position, row in enumerate(rows):
+        marker = "   (current)" if row.get("current") else ""
+        heading = (
+            f"{row.get('prefix', '')}{row.get('id')}  "
+            f"{truncate_text(row.get('preview'), 64)}{marker}"
+        )
+        detail = (
+            f"{row.get('messages', 0)} messages   "
+            f"{short_time(row.get('created_at'))}   {row.get('source', 'user')}"
+        )
+        entries.append((heading, detail))
+        if row.get("current"):
+            initial = position
+    try:
+        index = _run_select(
+            entries,
+            title=title,
+            hint="up/down move   enter rewind   esc cancel",
+            initial=initial,
+            page_size=8,
+        )
+    except Exception:
+        try:
+            return _numbered_tree_pick(rows, console=console, title=title)
+        except Exception:
+            return None
+    return rows[index] if index is not None else None
+
+
+def _numbered_tree_pick(
+    rows: Sequence[dict],
+    *,
+    console: Console | None,
+    title: str,
+) -> dict | None:
+    console = console or Console()
+    console.print(f"[bold]{title}[/bold]")
+    for row in rows:
+        marker = " (current)" if row.get("current") else ""
+        console.print(
+            f"{row.get('index'):>2}. {row.get('prefix', '')}{row.get('id')}  "
+            f"{truncate_text(row.get('preview'), 64)}{marker}"
+        )
+    try:
+        answer = input("Rewind to # (empty cancels) > ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    if not answer.isdigit():
+        return None
+    index = int(answer) - 1
+    return rows[index] if 0 <= index < len(rows) else None
+
+
 def _numbered_choice(
     values: Sequence[str],
     *,

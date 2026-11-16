@@ -28,6 +28,13 @@ def create_tools(
     web: bool = True,
     ask_user: bool = True,
     ask_callback=None,
+    work_board=None,
+    job_manager=None,
+    harness_policy=None,
+    job_wait_seconds: int = 5,
+    harness_ledger=None,
+    activate_callback=None,
+    dispatcher=None,
 ) -> list[Tool]:
     # Local imports keep ``castorcoder.tools.base`` importable from the planning
     # and skills modules without a package-initialisation cycle.
@@ -38,8 +45,9 @@ def create_tools(
     tracker = tracker or ChangeTracker()
     task_board = task_board or TaskBoard()
     skill_catalog = skill_catalog or SkillCatalog(workspace)
+    bash = BashTool(workspace)
     tools: list[Tool] = [
-        BashTool(workspace),
+        bash,
         ReadFileTool(workspace),
         WriteFileTool(workspace, tracker),
         EditFileTool(workspace, tracker),
@@ -54,6 +62,26 @@ def create_tools(
         tools.extend([WebSearchTool(), WebFetchTool()])
     if ask_user:
         tools.append(AskUserTool(ask_callback))
+    if work_board is not None:
+        from ..harness.policy import HarnessPolicy
+        from ..harness.tools import WorkItemTool
+
+        tools.append(
+            WorkItemTool(
+                work_board,
+                harness_policy or HarnessPolicy(),
+                ask_callback=ask_callback,
+                ledger=harness_ledger,
+                activate_callback=activate_callback,
+                dispatcher=dispatcher,
+            )
+        )
+    if job_manager is not None:
+        from ..harness.tools import BackgroundJobTool
+
+        tools.append(
+            BackgroundJobTool(job_manager, bash, wait_limit=job_wait_seconds)
+        )
     if git:
         tools.append(GitTool(workspace))
     if code_index is not None:
