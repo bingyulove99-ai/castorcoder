@@ -132,6 +132,9 @@ class Config:
     auto_index: bool = True
     auto_remember: bool = True
     memory_gate: bool = False
+    evolution: bool = False
+    evolution_mode: str = "observe"
+    evolution_budget_chars: int = 1200
     embedding_model: str = "hash"
     index_path: str | None = None
     temporal_retrieval: bool = True
@@ -264,6 +267,7 @@ class Config:
             ("temporal_retrieval", "CASTORCODER_TEMPORAL_RETRIEVAL"),
             ("index_history", "CASTORCODER_INDEX_HISTORY"),
             ("auto_remember", "CASTORCODER_AUTO_REMEMBER"),
+            ("evolution", "CASTORCODER_EVOLUTION"),
             ("auto_save", "CASTORCODER_AUTO_SAVE"),
             ("trim_tool_outputs", "CASTORCODER_TRIM_TOOL_OUTPUTS"),
             ("web_tools", "CASTORCODER_WEB_TOOLS"),
@@ -275,6 +279,16 @@ class Config:
             value = _env(env_name)
             if value is not None:
                 setattr(config, name, _as_bool(value))
+        config.evolution_mode = (
+            _env("CASTORCODER_EVOLUTION_MODE", default=config.evolution_mode)
+            or config.evolution_mode
+        )
+        config.evolution_budget_chars = int(
+            _env(
+                "CASTORCODER_EVOLUTION_BUDGET_CHARS",
+                default=str(config.evolution_budget_chars),
+            )
+        )
         config.reasoning_mode = (
             _env("CASTORCODER_REASONING", default=config.reasoning_mode)
             or config.reasoning_mode
@@ -391,6 +405,10 @@ class Config:
             raise ValueError("history_days must not be negative")
         if self.autonomy_mode not in {"off", "observe", "auto"}:
             raise ValueError("autonomy_mode must be off, observe, or auto")
+        if self.evolution_mode not in {"off", "observe", "auto"}:
+            raise ValueError("evolution_mode must be off, observe, or auto")
+        if not 200 <= self.evolution_budget_chars <= 8_000:
+            raise ValueError("evolution_budget_chars must be between 200 and 8000")
         if self.autonomy_scope not in {"read", "edit", "execute", "full"}:
             raise ValueError("autonomy_scope must be read, edit, execute, or full")
         if not 1 <= self.job_wait_seconds <= 300:

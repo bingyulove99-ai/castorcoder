@@ -14,7 +14,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-370%20passed-brightgreen.svg)](#验证与实测)
+[![Tests](https://img.shields.io/badge/tests-391%20passed-brightgreen.svg)](#验证与实测)
 [![Coverage](https://img.shields.io/badge/coverage-82%25-brightgreen.svg)](#验证与实测)
 [![Version](https://img.shields.io/badge/version-1.3.0-informational.svg)](CHANGELOG.md)
 
@@ -36,6 +36,7 @@
 - [MCP 工具生态](#mcp-工具生态)
 - [代码索引与混合检索](#代码索引与混合检索)
 - [长期记忆](#长期记忆)
+- [自进化 Playbook](#自进化-playbook)
 - [SuperAgent 工单与后台任务](#superagent-工作项与后台任务)
 - [开发者驾驶舱](#开发者驾驶舱)
 - [确定性工作流与发布门禁](#确定性工作流与发布门禁)
@@ -57,7 +58,7 @@ CastorCoder 是一个运行在终端里的 AI 编程 Agent。它保留 Claude Co
 用户输入 → 模型推理 → 工具调用 → 本地执行 → 结果回填 → 继续推理 → 最终回答
 ```
 
-在这个主循环之外，CastorCoder 补齐了真实仓库里绕不开的工程能力：工作区安全边界、实例级工具注册、权限策略、并发调度、上下文压缩、代码索引、长期记忆、会话持久化、结构化追踪、成本与轮次保护、本地可复现评测，以及发布门禁。
+在这个主循环之外，CastorCoder 补齐了真实仓库里绕不开的工程能力：工作区安全边界、实例级工具注册、权限策略、并发调度、上下文压缩、代码索引、层次化长期记忆、可回滚的自进化 Playbook、会话持久化、结构化追踪、成本与轮次保护、本地可复现评测，以及发布门禁。
 
 它既是可以直接使用的编程助手，也是一个结构清晰、可审计、可扩展的 Agent 系统实现：
 
@@ -107,9 +108,19 @@ CastorCoder 是一个运行在终端里的 AI 编程 Agent。它保留 Claude Co
 - **时间感知检索（TimelyRAG）**：查询里出现“as of 2024-03-01 / 上周 / before 2023-06”等时间线索时，在语义排序之上叠加有效区间距离，并可从归档版本中取回当时有效的代码；没有时间线索的查询排序完全不变。
 - **精确引用**：`search_code` 返回 `path:line` 与符号名，而不是整文件倾倒。
 - **可切换嵌入器**：默认离线哈希向量，也支持 `openai:text-embedding-3-small` 等语义向量。
-- **长期记忆**：按工作区隔离，支持 episode/decision/convention/preference/error/fact 六类记忆、内容去重、置信度、TTL、遗忘、替代关系与来源溯源。
+- **层次化长期记忆**：按工作区隔离，覆盖 working / episodic / semantic / procedural / archive 五层；保留决策、约定、偏好、错误、事实、经验与技能等类型，支持内容去重、置信度、显著性、TTL、来源溯源与遗忘。
+- **双时态记忆**：每条记忆带 `[valid_from, valid_to)` 有效区间；`revise` 产生新版本而不是覆盖旧内容，`search_memory(as_of=...)` 可以回答“当时我们相信什么”。
+- **记忆巩固**：`/memory consolidate` 会把高价值工作记忆提升为长期记忆、合并近似重复项、把陈旧情景记忆降级到 archive；`gc` 只负责最终清理。
+- **分层注入预算**：检索时按语义/情景/工作/程序记忆分配字符预算，槽位门按层限额，避免某类记忆挤占上下文。
 - **记忆门控**：可选的检索预算门、分类槽位门与反模式过滤，防止把临时噪音写进长期记忆。
 - **Markdown 镜像**：记忆可双向导出到人类可读的 `.castorcoder/MEMORY.md`。
+
+### 自进化
+
+- **可回滚的 Playbook**：从每轮运行中确定性提取信号（死循环、工具错误、轮次耗尽、用户纠正、验证成功），反思成带 id 的经验条目，增量策展进 `.castorcoder/evolution/playbook.json`；每次晋级前写版本快照，支持 `/evolve rollback`。
+- **ACE 式增量策展**：条目去重合并、分类容量上限、helpful/harmful 反馈计数与自动淘汰，避免反复重写提示词造成的“简洁性偏见”和“上下文坍缩”。
+- **安全边界**：默认关闭，`--evolve` 开启后默认 `observe`（只生成提案，人工 `/evolve promote`）；`auto` 也必须通过内容门禁（拒绝密钥、URL、代码围栏、瞬时运维状态与提示注入样式），且永不修改源码、权限策略或 Shell 白名单。
+- **Procedural memory 与 SKILL 草案**：晋级经验会镜像进 `procedural` 记忆；证据充分的条目自动起草 `.castorcoder/evolution/skills-drafts/` 下的 `SKILL.md`，必须人工移动才会被技能目录发现。
 
 ### 工作流与质量
 
@@ -344,16 +355,32 @@ castorcoder --rebuild-index -p "定位工作区路径校验的实现位置"
                        # 取回该日期有效的版本（含归档修订）
 ```
 
-### 长期记忆
+### 长期记忆与自进化
 
 ```text
 /memory stats
+/memory layers
 /memory search 发布流程
-/memory forget <id>
+/memory search 发布流程 --as-of 2025-01-01   # 当时有效的版本
+/memory consolidate
 /memory gc
 ```
 
 运行前会自动召回相关记忆并作为“检索到的数据”注入，运行后可自动沉淀；记忆按工作区隔离，不会跨项目污染。
+
+自进化默认关闭，显式开启后默认只生成经验提案：
+
+```bash
+castorcoder --evolve                 # observe：收集信号、生成提案，人工晋级
+castorcoder --evolve --evolution-mode auto   # 通过安全门后自动晋级，可回滚
+```
+
+```text
+/evolve status
+/evolve run
+/evolve promote <id>
+/evolve rollback [version]
+```
 
 ### SuperAgent 工作项与后台任务
 
@@ -457,6 +484,8 @@ castorcoder [选项] [子命令]
 | `--no-status` | 关闭实时状态行 |
 | `--no-index` | 禁用代码索引与 `search_code` |
 | `--no-memory` | 禁用长期记忆 |
+| `--evolve` | 启用自进化 Playbook 与 procedural memory |
+| `--evolution-mode MODE` | 自进化策略：`off`、`observe`（默认，只提案）、`auto`（过门自动晋级） |
 | `--rebuild-index` | 启动时全量重建索引 |
 | `--no-trace` | 不写 JSONL 追踪（默认写入） |
 | `--trace` | 显式开启追踪 |
@@ -518,7 +547,8 @@ castorcoder-eval --suite evals/suites/retrieval_temporal.toml --verbose
 | `/undo` | 恢复本次会话修改过的文件 |
 | `/index [--force]` | 构建或更新代码索引，`--force` 全量重建 |
 | `/search <query> [--as-of date]` | 混合检索；`--as-of` 取回该日期有效的版本，含归档修订 |
-| `/memory list / search / stats / forget / gc` | 长期记忆管理 |
+| `/memory [list [layer] / search / layers / consolidate / stats / forget / gc]` | 层次化长期记忆管理 |
+| `/evolve [status / run / promote <id> / reject <id> / rollback [ver] / mode]` | 自进化 Playbook 状态、反思、晋级、回滚与模式切换 |
 | `/save [name]` | 原子保存会话，可指定自定义 ID |
 | `/sessions [--all]` | 列出本工作区会话，`--all` 查看所有工作区 |
 | `/resume [id]` | 打开会话选择器，或按编号/ID 直接恢复；恢复后完整重放历史 |
@@ -602,6 +632,11 @@ embedding_model = "hash"            # hash | hash:512 | openai:text-embedding-3-
 memory = true
 auto_remember = true
 memory_gate = false
+
+# 自进化（默认关闭；开启后默认 observe，只生成提案）
+evolution = false
+evolution_mode = "observe"          # off | observe | auto
+evolution_budget_chars = 1200       # playbook 注入上限
 
 # SuperAgent harness
 superagent = true
@@ -695,6 +730,9 @@ risk = "read"
 | `auto_remember` | `CASTORCODER_AUTO_REMEMBER` | `true` | 运行后自动沉淀 |
 | `memory_gate` | 无 | `false` | 启用记忆门控 |
 | `memory_path` | `CASTORCODER_MEMORY_PATH` | 工作区内 | 记忆数据库路径 |
+| `evolution` | `CASTORCODER_EVOLUTION` | `false` | 启用自进化 Playbook |
+| `evolution_mode` | `CASTORCODER_EVOLUTION_MODE` | `observe` | `off` / `observe` / `auto` |
+| `evolution_budget_chars` | `CASTORCODER_EVOLUTION_BUDGET_CHARS` | `1200` | Playbook 注入字符预算 |
 | `mcp_servers` | 仅 TOML | 空 | MCP Server 配置 |
 
 ### 其他环境变量
@@ -861,28 +899,58 @@ castorcoder -p "搜索 executor 里并发分组的实现"
 
 ## 长期记忆
 
-`MemoryStore` 是按工作区隔离的 SQLite 数据库，支持六类记忆：
+`MemoryStore` 是按工作区隔离的 SQLite 数据库，采用认知科学的五层结构：
 
-| 类型 | 用途 |
-|---|---|
-| `episode` | 一次任务发生了什么 |
-| `decision` | 明确的技术决策与根因 |
-| `convention` | 项目约定与风格 |
-| `preference` | 用户偏好与指令 |
-| `error` | 可复用的错误与修复经验 |
-| `fact` | 稳定事实 |
+| 层 | 回答的问题 | 典型内容 | 生命周期 |
+|---|---|---|---|
+| `working` | 当前会话正在处理什么 | 会话级草稿、临时上下文 | 短 TTL，按访问与置信度提升 |
+| `episodic` | 过去一次任务发生了什么 | episode、错误与修复现场 | 会随时间衰减、归档 |
+| `semantic` | 项目当前相信什么 | fact、convention、decision、preference | 长期，可修订 |
+| `procedural` | 事情应该怎么做 | lesson、skill（自进化经验） | 长期，带有效期与来源 |
+| `archive` | 过去曾相信什么 | 被修订或降级的记录 | 保留审计，可 `as-of` 回看 |
 
-能力包括：内容哈希去重、置信度、TTL、`superseded_by` 替代关系、来源溯源、BM25 + 向量检索（同样使用 RRF 融合）、`forget` / `gc` / `list` / `stats`。
+记忆类型包括 `episode`、`decision`、`convention`、`preference`、`error`、`fact`、`lesson`、`skill`；kind 决定默认层（例如 `lesson` 进入 procedural，`episode` 进入 episodic，会话级记录进入 working）。
 
-运行前会把相关记忆以“检索到的数据”注入系统提示词，并限制 Token 预算；运行后 `MemoryWriter` 会把变更文件、工具错误、用户指令和根因陈述分别沉淀为对应类型。注入内容不会被当作指令执行。
+核心能力：
 
-可选的记忆门控（`memory_gate = true`）包括：
+- **混合检索**：FTS5/BM25 + 向量，RRF 融合后再按显著性与新近度温和重排；命中会累积访问证据。
+- **双时态有效性**：每条记录保存 `valid_from`/`valid_to`；`revise` 关闭旧版本并产生新版本，`superseded_by` 形成可追溯链，`search_memory(as_of="2025-01-01")` 取回当时有效的版本。
+- **巩固与遗忘**：`consolidate()` 把高价值 working 记忆提升为长期记忆、合并近似重复项、把陈旧低访问的 episodic 记忆降级到 archive；`gc` 清理过期、被替代与过旧的记录。
+- **分层注入**：`build_context` 按层分配字符预算，`SlotGate` 按层设置槽位上限，避免情景记忆洪泛淹没稳定的项目约定。
+- **可审计**：`stats()` 返回逐层计数、会话数与归档数；记忆可镜像到 `.castorcoder/MEMORY.md`，方便人工阅读与版本管理。
 
-- **检索门**：按 Token 预算限制注入量。
-- **槽位门**：按类目限制容量，例如 10 条约定、15 条决策、20 条事实，超出时淘汰最久未用项。
-- **反模式过滤**：拒绝“我接下来要运行 pytest”“让我看看第 10 行”这类临时噪音。
+运行前会把相关记忆以“检索到的数据”注入系统提示词；运行后 `MemoryWriter` 会把变更文件、工具错误、用户指令和根因陈述分别沉淀为对应类型与层级。注入内容不会被当作指令执行。
 
-记忆可镜像到 `.castorcoder/MEMORY.md`，方便人工阅读与版本管理。
+可选的记忆门控（`memory_gate = true`）包括检索门、分类槽位门与反模式过滤，拒绝“我接下来要运行 pytest”“让我看看第 10 行”这类临时噪音。
+
+---
+
+## 自进化 Playbook
+
+自进化把每轮运行变成可复用策略，但**只演进上下文层面的软状态**：
+
+1. **信号提取**：从本轮消息与统计中确定性识别死循环、工具错误、`max_rounds`、空回复、用户纠正、验证成功与工具序列。
+2. **反思（Reflector）**：把信号蒸馏为带类别、触发词与置信度的候选经验；失败给出恢复/排错建议，验证成功给出可复用的工作流。
+3. **策展（Curator）**：与已有条目做语义近似去重，只做增量更新；按类别容量与总容量封顶，不让 playbook 无限膨胀。
+4. **门禁（Gate）**：拒绝密钥、URL、代码围栏、瞬时运维状态、元记忆陈述与提示注入样式的文本；`observe` 模式只记录为提案，`auto` 模式也必须过门才能晋级。
+5. **反馈归因**：注入的条目在当前轮“完成 + 零工具失败 + 实际跑了验证”时记 `helpful`，明确失败停止时记 `harmful`；持续有害的条目自动 `retired`。
+6. **回滚**：每次晋级前写 `.castorcoder/evolution/versions/playbook-v<N>.json` 快照，`/evolve rollback` 可恢复；最多保留 20 份。
+7. **技能沉淀**：证据数 ≥ 3 且反馈为正的条目录入 procedural memory，并生成 `.castorcoder/evolution/skills-drafts/<slug>/SKILL.md` 草案；草案不会被 `SkillCatalog` 自动发现。
+
+存储布局：
+
+```text
+.castorcoder/evolution/
+├── playbook.json        # 版本、active 条目、待审提案、已处理 run
+├── episodes.jsonl       # 每轮信号（有界保留最近 500 条）
+├── ledger.jsonl         # propose/promote/reject/rollback/outcome/draft 审计
+├── versions/            # 晋级前快照，保留最近 20 份
+└── skills-drafts/       # 待人工安装的 SKILL.md 草案
+```
+
+推荐用法：先以 `observe` 观察一段时间，定期 `/evolve status` 审核提案；对稳定的工作区再切到 `auto`，并保留回滚路径。自进化不会修改源码、权限策略或 Shell 白名单，也不会自动安装技能。
+
+设计参考：[Agentic Context Engineering](https://www.alphaxiv.org/abs/2510.04618) 的增量 playbook 与 helpful/harmful 反馈、[Self-Evolving Coding Agents](https://arxiv.org/html/2608.03392v2) 的技能/记忆进化分类、[Socratic-SWE 与 CODESKILL](https://tonybai.com/2026/08/19/self-evolving-coding-agent-harness-map/) 的轨迹蒸馏、[RRSI](https://www.aminer.cn/pub/6ab1eda925ef7be5fb7b4250/rrsi-regularized-recursive-self-improvement-of-agent-harnesses) 的递归改进约束，以及 [五层记忆架构](https://aihot.virxact.com/items/cmu2nsou40d0mrovq7ug8uaq1) 与双时态记忆实践；项目原有的 TimelyRAG 时间解析被复用于记忆的 `as-of` 检索。
 
 ---
 
@@ -1082,6 +1150,15 @@ print(state["final_report"])
 
 ## 架构说明
 
+完整分层架构图（覆盖全部 10 个包、88 个模块；点击打开可缩放 SVG）：
+
+[![CastorCoder 分层架构图](assets/diagrams/architecture-1.4.png)](assets/diagrams/architecture-1.4.svg)
+
+- 可缩放源码：[`assets/diagrams/architecture-1.4.svg`](assets/diagrams/architecture-1.4.svg)
+- 位图预览：[`assets/diagrams/architecture-1.4.png`](assets/diagrams/architecture-1.4.png)
+
+核心运行时流向（简化）：
+
 ```mermaid
 flowchart LR
     U["CLI / Python API"] --> A["Agent 主循环"]
@@ -1098,6 +1175,8 @@ flowchart LR
     R --> M["长期记忆工具"]
     R --> P["MCP 工具适配"]
     R --> H["SuperAgent 工单 / 后台任务"]
+    A --> MEM["五层长期记忆"]
+    A --> EVO["自进化 Playbook / 技能草案"]
     A --> E["事件总线"]
     X --> E
     E --> J["JSONL 追踪 / 自定义观察器"]
@@ -1118,7 +1197,8 @@ flowchart LR
 | `workspace.py` | 工作区根目录与路径安全 |
 | `session.py` | 原子会话保存、加载与旧格式迁移 |
 | `harness/` | SuperAgent 工单板、书面规则与 mandate、范围执行、worktree 派工、后台任务、outbox、审计账本、健康检查与恢复协议 |
-| `memory/` | 记忆存储、检索、写入、门控与 Markdown 镜像 |
+| `memory/` | 五层记忆存储、双时态检索、写入、巩固、门控与 Markdown 镜像 |
+| `evolution/` | 运行信号、反思、门禁、增量 Playbook、反馈归因、快照回滚与 SKILL 草案 |
 | `index/` | 分块、嵌入、SQLite FTS5/向量存储、RRF 检索、修订归档与 TimelyRAG 时间重排 |
 | `graph/` | 波次图引擎与内置工作流 |
 | `autorun.py` | 测试入口发现、执行与 MANIFEST 生成 |
@@ -1140,7 +1220,7 @@ flowchart LR
 
 | 检查项 | 结果 |
 |---|---|
-| 自动化测试 | **370 passed** |
+| 自动化测试 | **391 passed** |
 | 分支覆盖率 | **82%**（CI 门槛 80%） |
 | 静态检查 | `ruff check` 通过 |
 | 编译检查 | `compileall` 通过 |
@@ -1204,7 +1284,8 @@ CastorCoder/
 │   ├── executor.py        # 权限感知执行器
 │   ├── tools/             # 内置工具
 │   ├── index/             # 代码索引与检索
-│   ├── memory/            # 长期记忆
+│   ├── memory/            # 五层长期记忆
+│   ├── evolution/         # 自进化 Playbook 与技能草案
 │   ├── graph/             # 波次工作流引擎
 │   ├── evals/             # 评测与发布门禁
 │   ├── dashboard/         # 本地驾驶舱

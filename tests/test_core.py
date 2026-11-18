@@ -8,7 +8,7 @@ from castorcoder.tools import ALL_TOOLS, create_tools
 
 
 def test_version_and_public_api():
-    assert __version__ in ("1.1.0", "1.2.0", "1.3.0")
+    assert __version__ in ("1.1.0", "1.2.0", "1.3.0", "1.4.0")
     assert Agent and LLM and Config and Workspace
     assert len(ALL_TOOLS) == 7  # compatibility surface
     # production surface: core tools, multi_edit, tasks, skills, sub-agent,

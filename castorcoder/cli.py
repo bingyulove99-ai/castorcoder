@@ -322,6 +322,17 @@ def _parse_args(argv: list[str] | None = None):
     parser.add_argument("--doctor", action="store_true", help="Check configuration without calling a model")
     parser.add_argument("--no-index", action="store_true", help="Disable code index tools")
     parser.add_argument("--no-memory", action="store_true", help="Disable long-term memory")
+    parser.add_argument(
+        "--evolve",
+        action="store_true",
+        help="Enable self-evolution (evolving playbook + procedural memory)",
+    )
+    parser.add_argument(
+        "--evolution-mode",
+        choices=["off", "observe", "auto"],
+        metavar="MODE",
+        help="Self-evolution: off, observe (proposals only), or auto (default: observe)",
+    )
     parser.add_argument("--rebuild-index", action="store_true", help="Force a full workspace index rebuild")
     parser.add_argument("--mcp", action="store_true", help="Start MCP servers from config")
     parser.add_argument("--approve", action="store_true", help="Ask interactively before blocked tools")
@@ -433,6 +444,27 @@ def main(argv: list[str] | None = None):
         code_index = None
         memory_store = None
 
+    evolution_engine = None
+    evolution_mode = args.evolution_mode or config.evolution_mode
+    evolution_requested = (
+        args.evolve or args.evolution_mode is not None or config.evolution
+    )
+    if evolution_requested and evolution_mode != "off":
+        from .evolution import EvolutionEngine
+
+        try:
+            evolution_engine = EvolutionEngine(
+                workspace.root,
+                mode=evolution_mode,
+                memory_store=memory_store,
+                budget_chars=config.evolution_budget_chars,
+            )
+        except Exception as exc:
+            console.print(
+                f"[yellow bold]Evolution notice:[/] Could not initialize the "
+                f"playbook ({exc}). Proceeding without self-evolution."
+            )
+
     if args.rebuild_index and code_index is not None:
         stats = code_index.update(force=True)
         console.print(f"[green]Index rebuilt:[/] {stats.as_dict()}")
@@ -472,6 +504,7 @@ def main(argv: list[str] | None = None):
             memory_inject=config.memory,
             memory_gate=config.memory_gate,
             auto_remember=config.memory and config.auto_remember,
+            evolution_engine=evolution_engine,
             code_index=code_index,
             extra_tools=extra_tools,
             approval_callback=_make_approval() if args.approve else None,
@@ -1045,6 +1078,11 @@ def _doctor(config: Config, workspace: Workspace) -> int:
         f"(history: {'on' if config.index_history else 'off'}, "
         f"retention: {retention})",
         f"Memory: {'enabled' if config.memory else 'disabled'}",
+        (
+            f"Self-evolution: enabled ({config.evolution_mode})"
+            if config.evolution
+            else "Self-evolution: disabled"
+        ),
         f"Web tools: {'enabled' if config.web_tools else 'disabled'}",
         f"Ask user: {'enabled' if config.ask_user else 'disabled'}",
         f"Reasoning display: {config.reasoning_mode}",
@@ -1449,6 +1487,8 @@ def _handle_command(command: str, agent: Agent, config: Config, trace_path: Path
                 console.print(Text(render_hits(hits)))
     elif command == "/memory" or command.startswith("/memory "):
         _handle_memory(command, agent)
+    elif command == "/evolve" or command.startswith("/evolve "):
+        _handle_evolution(command, agent)
     elif command == "/tools":
         table = Table(
             box=box.SIMPLE_HEAD, padding=(0, 1), pad_edge=False, show_edge=False
@@ -2250,12 +2290,14 @@ def _memory_table(records) -> Table:
         box=box.SIMPLE_HEAD, padding=(0, 1), pad_edge=False, show_edge=False
     )
     table.add_column("ID", style="cyan", no_wrap=True)
+    table.add_column("LAYER", no_wrap=True)
     table.add_column("KIND", no_wrap=True)
     table.add_column("CONF", justify="right", no_wrap=True)
     table.add_column("CONTENT", overflow="fold", ratio=1)
     for record in records:
         table.add_row(
             Text(str(record.id)),
+            str(record.effective_layer()),
             str(record.kind),
             f"{record.confidence:.2f}",
             Text(record.content),
@@ -2274,9 +2316,27 @@ def _handle_memory(command: str, agent: Agent) -> None:
     argument = argument.strip()
     if action == "search":
         if not argument:
-            console.print(Text("Usage: /memory search <query>", style="yellow"))
+            console.print(
+                Text("Usage: /memory search <query> [--as-of <date>]", style="yellow")
+            )
             return
-        hits = store.search(argument, k=10)
+        as_of = None
+        query = argument
+        if " --as-of " in argument:
+            query, _, as_of = argument.partition(" --as-of ")
+            query, as_of = query.strip(), as_of.strip()
+        elif argument.startswith("--as-of "):
+            query, as_of = "", argument[len("--as-of "):].strip()
+        if not query:
+            console.print(
+                Text("Usage: /memory search <query> [--as-of <date>]", style="yellow")
+            )
+            return
+        try:
+            hits = store.search(query, k=10, as_of=as_of or None)
+        except ValueError as exc:
+            console.print(Text(f"Invalid --as-of value: {exc}", style="yellow"))
+            return
         if not hits:
             console.print("[dim]No relevant memories.[/dim]")
             return
@@ -2291,16 +2351,121 @@ def _handle_memory(command: str, agent: Agent) -> None:
             )
     elif action == "gc":
         console.print(f"[green]Garbage-collected {store.gc()} memories.[/green]")
+    elif action == "consolidate":
+        result = store.consolidate()
+        console.print(
+            "[green]Consolidated:[/] "
+            f"promoted={result['promoted']}, merged={result['merged']}, "
+            f"archived={result['archived']}."
+        )
+    elif action == "layers":
+        console.print_json(
+            json.dumps(store.stats()["layers"], ensure_ascii=False, default=str)
+        )
     elif action == "stats":
         console.print_json(json.dumps(store.stats(), ensure_ascii=False, default=str))
     elif action == "list":
-        records = store.list(limit=50)
+        records = store.list(limit=50, layer=argument or None)
         if not records:
             console.print("[dim]Memory is empty.[/dim]")
             return
         console.print(_memory_table(records))
     else:
-        console.print(Text("Usage: /memory [list|search <q>|stats|forget <id>|gc]", style="yellow"))
+        console.print(Text(
+            "Usage: /memory [list [layer]|search <q>|layers|consolidate|stats|"
+            "forget <id>|gc]",
+            style="yellow",
+        ))
+
+
+def _handle_evolution(command: str, agent: Agent) -> None:
+    engine = agent.evolution_engine
+    if engine is None:
+        console.print(
+            "[yellow]Self-evolution is disabled. Start with --evolve or set "
+            "evolution = true in the config.[/yellow]"
+        )
+        return
+    _, _, tail = command.partition(" ")
+    action, _, argument = tail.partition(" ")
+    action = action or "status"
+    argument = argument.strip()
+    if action == "status":
+        console.print_json(json.dumps(engine.status(), ensure_ascii=False, default=str))
+        lessons = engine.store.active_lessons()
+        if lessons:
+            table = Table(
+                box=box.SIMPLE_HEAD, padding=(0, 1), pad_edge=False, show_edge=False
+            )
+            table.add_column("ID", style="cyan", no_wrap=True)
+            table.add_column("CATEGORY", no_wrap=True)
+            table.add_column("H/X", justify="right", no_wrap=True)
+            table.add_column("CONTENT", overflow="fold", ratio=1)
+            for lesson in lessons:
+                table.add_row(
+                    Text(lesson.id),
+                    lesson.category,
+                    f"{lesson.helpful}/{lesson.harmful}",
+                    Text(lesson.content),
+                )
+            console.print(table)
+        proposals = engine.store.proposal_lessons()
+        if proposals:
+            console.print(
+                f"[dim]{len(proposals)} proposal(s): "
+                "/evolve promote <id> | /evolve reject <id>[/dim]"
+            )
+    elif action == "run":
+        outcome = engine.reflect_recent()
+        console.print(
+            "[green]Reflection:[/] "
+            f"episodes={int(outcome.episode_recorded)}, "
+            f"candidates={outcome.candidates}, proposals={outcome.proposals}, "
+            f"promotions={outcome.promotions}."
+        )
+    elif action == "promote":
+        if not argument:
+            console.print(Text("Usage: /evolve promote <id>", style="yellow"))
+            return
+        lesson = engine.promote(argument)
+        if lesson is None:
+            console.print("[yellow]Unknown or already active lesson.[/yellow]")
+            return
+        console.print(
+            f"[green]Promoted {lesson.id} at playbook version "
+            f"{engine.store.stats()['version']}.[/green]"
+        )
+    elif action == "reject":
+        if not argument:
+            console.print(Text("Usage: /evolve reject <id>", style="yellow"))
+            return
+        console.print(
+            "[green]Rejected.[/green]"
+            if engine.reject(argument) else "[yellow]Unknown proposal.[/yellow]"
+        )
+    elif action == "rollback":
+        try:
+            target = engine.rollback(argument or None)
+        except ValueError as exc:
+            console.print(Text(f"Rollback failed: {exc}", style="yellow"))
+        else:
+            console.print(f"[green]Rolled back to playbook v{target}.[/green]")
+    elif action == "mode":
+        if not argument:
+            console.print(Text("Usage: /evolve mode off|observe|auto", style="yellow"))
+            return
+        try:
+            engine.set_mode(argument)
+        except ValueError as exc:
+            console.print(Text(str(exc), style="yellow"))
+        else:
+            console.print(f"[green]Self-evolution mode: {engine.mode}[/green]")
+    else:
+        console.print(Text(
+            "Usage: /evolve [status|run|promote <id>|reject <id>|"
+            "rollback [version]|mode off|observe|auto]",
+            style="yellow",
+        ))
 
 
 def _make_ask():
@@ -2378,7 +2543,8 @@ _HELP_ROWS = (
     ("/undo", "Restore files changed this session"),
     ("/index", "Build or update the code index (--force rebuilds)"),
     ("/search <q> [--as-of date]", "Hybrid search; as-of includes archived revisions"),
-    ("/memory ...", "list | search | stats | forget | gc long-term memory"),
+    ("/memory ...", "list | search | layers | consolidate | stats | forget | gc"),
+    ("/evolve ...", "status | run | promote <id> | reject <id> | rollback [ver] | mode"),
     ("/save [name]", "Atomically save the session (optional custom ID)"),
     ("/sessions", "List saved sessions (--all for every workspace)"),
     ("/resume [id]", "Pick a saved conversation, or restore <#> / <id>"),

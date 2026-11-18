@@ -2,7 +2,29 @@
 
 本文件记录 CastorCoder 的用户可见变化。格式参考 Keep a Changelog，版本号遵循语义化版本。
 
-## 未发布
+## 1.4.0
+
+### 自进化 Playbook
+
+- 新增 `castorcoder/evolution/`：运行信号提取、反思、门禁、增量策展、反馈归因、版本快照与 SKILL 草案生成。
+  - `--evolve` / `evolution = true` 开启，默认 `observe` 只生成提案；`--evolution-mode auto` 通过安全门后自动晋级，`/evolve rollback` 可回滚。
+  - Playbook 条目带 id、类别、触发词、helpful/harmful 计数；Curator 只做增量 add/merge/retire，按类别与总量封顶。
+  - 门禁拒绝密钥、URL、代码围栏、瞬时运维状态、元记忆陈述与提示注入样式文本；自进化永不修改源码、权限策略或 Shell 白名单。
+  - 晋级经验镜像进 `procedural` 记忆；证据充分的条目在 `.castorcoder/evolution/skills-drafts/` 生成 `SKILL.md` 草案，但不会被技能目录自动发现。
+  - 新增 `/evolve status|run|promote|reject|rollback|mode`、`evolution_mode`、`evolution_budget_chars` 及对应环境变量。
+  - `AgentStats` 新增 `evolution_injected`、`evolution_proposals`、`evolution_promotions`；新增 `evolution.playbook` 与 `evolution.outcome` 事件。
+
+### 层次化长期记忆
+
+- `MemoryStore` 升级为五层结构：working / episodic / semantic / procedural / archive；新增 `lesson`、`skill` 类型。
+  - 旧 SQLite 数据库原地迁移：新增 layer、scope、session_id、importance、access_count、last_accessed、valid_from、valid_to 列并回填。
+  - 双时态：`revise()` 生成新版本并关闭旧记录的有效期；`search_memory(as_of=...)` 可回看历史版本。
+  - 会话级 working memory 只在当前会话可见；`consolidate()` 会提升高价值工作记忆、合并近似重复项、把陈旧情景记忆降级到 archive。
+  - 检索在 RRF 之后按显著性、置信度与新近度温和重排，并累计访问证据；注入按层分配字符预算，`SlotGate` 按层限额。
+  - `update_memory` 新增 `update`、`consolidate` action 以及 layer/scope/importance 参数；`search_memory` 新增 `layer`、`as_of`；`/memory` 新增 `layers`、`consolidate` 与按层列表。
+  - 版本升级到 1.4.0；新增 21 个离线测试，全量 391 个测试通过。
+
+### 检索与评测
 
 - 代码检索引入 TimelyRAG 时间感知重排与历史修订归档：
   - 新增 `castorcoder/index/temporal.py`：两阶段检索，阶段二按

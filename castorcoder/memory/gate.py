@@ -136,6 +136,15 @@ class RetrievalGate:
             return True, clean, f"gate failed open ({type(exc).__name__})"
 
 
+DEFAULT_LAYER_CAPS = {
+    "working": 6,
+    "episodic": 6,
+    "semantic": 8,
+    "procedural": 6,
+    "archive": 0,
+}
+
+
 class SlotGate:
     """Filters retrieved memory hits to keep only high-value items."""
 
@@ -147,11 +156,18 @@ class SlotGate:
         hits: list[MemoryHit],
         *,
         message: str = "",
+        caps: dict[str, int] | None = None,
     ) -> list[MemoryHit]:
-        """Keep hits above threshold, rejecting obsolete or low-confidence records."""
+        """Keep hits above threshold, rejecting obsolete or low-confidence records.
+
+        When ``caps`` is supplied (or the defaults apply), each cognitive layer
+        may occupy only a bounded number of slots, so a flood of episodic
+        records cannot crowd out durable conventions.
+        """
         if not hits:
             return []
-
+        limits = {**DEFAULT_LAYER_CAPS, **(caps or {})}
+        counts: dict[str, int] = {}
         selected: list[MemoryHit] = []
         for hit in hits:
             # Drop superseded or expired
@@ -162,6 +178,11 @@ class SlotGate:
             if hit.score < self.threshold and hit.record.confidence < 0.6:
                 continue
 
+            layer = hit.record.effective_layer()
+            limit = limits.get(layer, 0)
+            if limit <= 0 or counts.get(layer, 0) >= limit:
+                continue
+            counts[layer] = counts.get(layer, 0) + 1
             selected.append(hit)
 
         return selected
@@ -230,6 +251,8 @@ def export_memory_markdown(store: MemoryStore, target_path: Path | None = None) 
         "error": "Resolved Bugs & Known Gotchas",
         "fact": "Project Facts & Reference Data",
         "episode": "Historical Episodes",
+        "lesson": "Procedural Lessons",
+        "skill": "Procedural Skills",
     }
 
     total_exported = 0

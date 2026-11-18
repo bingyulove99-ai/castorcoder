@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "castorcoder"
-version = "1.3.0"
+version = "1.4.0"
 description = "可观测、工作区安全、受 Claude Code 架构启发的 AI 编程 Agent"
 readme = "README.md"
 license = "MIT"
