@@ -431,7 +431,9 @@ def list_sessions(limit: int = 20, workspace: str | Path | None = None) -> list[
     # Merge in-flight journals; a newer checkpoint wins over the last save.
     for item in list_journals(limit=200, workspace=workspace):
         existing = sessions.get(item["id"])
-        if existing is None or item["saved_at_ts"] > existing["saved_at_ts"]:
+        # Coarse clocks (e.g. Windows) can give both writes the same tick; an
+        # existing journal means the turn never finished, so it wins the tie.
+        if existing is None or item["saved_at_ts"] >= existing["saved_at_ts"]:
             sessions[item["id"]] = item
 
     ordered = sorted(sessions.values(), key=lambda item: item["saved_at_ts"], reverse=True)
@@ -482,7 +484,7 @@ def latest_session(workspace: str | Path | None = None) -> dict | None:
                 if journal is not None and (
                     loaded is None
                     or float(journal.get("saved_at_ts") or 0)
-                    > float(loaded.get("saved_at_ts") or 0)
+                    >= float(loaded.get("saved_at_ts") or 0)
                 ):
                     item = journal_summary(journal)
                     if item is not None:
@@ -513,7 +515,7 @@ def latest_session(workspace: str | Path | None = None) -> dict | None:
     journal_item = latest_journal(workspace)
     if journal_item is not None and (
         pointer_item is None
-        or journal_item["saved_at_ts"] > pointer_item.get("saved_at_ts", 0)
+        or journal_item["saved_at_ts"] >= pointer_item.get("saved_at_ts", 0)
     ):
         return journal_item
     if pointer_item is not None:

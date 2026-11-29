@@ -107,6 +107,37 @@ def test_interrupted_journal_becomes_the_resume_target(tmp_path, monkeypatch):
     assert latest_session(workspace)["interrupted"] is True
 
 
+def test_journal_wins_when_the_timestamp_ties(tmp_path, monkeypatch):
+    current = _isolate(monkeypatch, tmp_path)
+    current.mkdir(parents=True)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    frozen = 1_800_000_000.0
+    monkeypatch.setattr(session_module.time, "time", lambda: frozen)
+
+    saved = save_session(
+        [{"role": "user", "content": "first prompt"}],
+        "model",
+        "tie-break",
+        metadata={"workspace": str(workspace.resolve())},
+    )
+    write_journal(
+        [
+            {"role": "user", "content": "first prompt"},
+            {"role": "user", "content": "second prompt that was interrupted"},
+        ],
+        "model",
+        saved,
+        workspace=workspace,
+        status="interrupted",
+    )
+
+    listed = list_sessions(workspace=workspace)
+    assert listed[0]["id"] == saved
+    assert listed[0]["interrupted"] is True
+    assert latest_session(workspace)["interrupted"] is True
+
+
 def test_repair_fills_missing_tool_results():
     messages = [
         {"role": "user", "content": "fix it"},
