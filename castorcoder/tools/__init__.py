@@ -13,7 +13,7 @@ from .glob_tool import GlobTool
 from .grep import GrepTool
 from .read import ReadFileTool
 from .web import WebFetchTool, WebSearchTool
-from .write import WriteFileTool
+from .write import AppendFileTool, WriteFileTool
 
 
 def create_tools(
@@ -50,6 +50,7 @@ def create_tools(
         bash,
         ReadFileTool(workspace),
         WriteFileTool(workspace, tracker),
+        AppendFileTool(workspace, tracker),
         EditFileTool(workspace, tracker),
         MultiEditTool(workspace, tracker),
         GlobTool(workspace),

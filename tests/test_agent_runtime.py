@@ -11,6 +11,8 @@ from castorcoder.executor import PermissionPolicy, ToolExecutor, redact_data, re
 from castorcoder.llm import LLMResponse, ToolCall
 from castorcoder.tools.agent import AgentTool
 from castorcoder.tools.base import Tool, ToolRegistry
+from castorcoder.tools.write import AppendFileTool, WriteFileTool
+from castorcoder.workspace import Workspace
 
 
 class ScriptedLLM:
@@ -95,6 +97,73 @@ def test_repeated_tool_batch_triggers_loop_guard(tmp_path):
     assert result.stats.tool_calls == 2
 
 
+def _malformed_response(call_id="bad", finish_reason="length"):
+    return LLMResponse(
+        tool_calls=[
+            ToolCall(
+                call_id,
+                "echo",
+                {},
+                arguments_error="Unterminated string starting at: line 1 column 13",
+            )
+        ],
+        finish_reason=finish_reason,
+        completion_tokens=4_096,
+    )
+
+
+def test_malformed_tool_calls_are_not_treated_as_a_loop(tmp_path):
+    responses = [
+        _malformed_response("bad-1"),
+        _malformed_response("bad-2"),
+        _tool_response("ok", "echo", "recovered"),
+        LLMResponse(content="done"),
+    ]
+    agent = Agent(ScriptedLLM(responses), tools=[EchoTool()], workspace=tmp_path)
+    result = agent.run("write a big file")
+
+    assert result.stats.stop_reason == "completed"
+    assert result.output == "done"
+    # The retries fail, but each one gets the parse error and actionable
+    # guidance instead of being mistaken for an identical repeated batch.
+    assert result.stats.tool_failures == 2
+    assert any(
+        "append_file" in str(message.get("content", ""))
+        for message in agent.messages
+    )
+    assert all(
+        "loop guard" not in str(message.get("content", ""))
+        for message in agent.messages
+    )
+
+
+def test_three_malformed_rounds_stop_with_specific_reason(tmp_path):
+    responses = [_malformed_response(f"bad-{index}") for index in range(3)]
+    agent = Agent(ScriptedLLM(responses), tools=[EchoTool()], workspace=tmp_path)
+    result = agent.run("write a big file")
+
+    assert result.stats.stop_reason == "tool_arguments"
+    assert "too large for one response" in result.output
+
+
+def test_task_board_updates_do_not_count_as_exploration(tmp_path):
+    responses = [
+        LLMResponse(tool_calls=[
+            ToolCall(f"task-{index}", "task_board", {"action": "add", "title": f"item {index}"})
+        ])
+        for index in range(6)
+    ]
+    responses.append(LLMResponse(content="planned"))
+    agent = Agent(ScriptedLLM(responses), workspace=tmp_path)
+    result = agent.run("plan the work")
+
+    assert result.output == "planned"
+    assert not any(
+        "six rounds reading" in str(message.get("content", ""))
+        for message in agent.messages
+    )
+
+
 def test_trace_contains_structured_lifecycle_events(tmp_path):
     trace = tmp_path / "trace.jsonl"
     agent = Agent(
@@ -158,6 +227,19 @@ def test_executor_reports_tool_argument_json_error():
     result = executor.execute(call, "run-bad-json")
     assert not result.success
     assert "invalid JSON" in result.output
+
+
+def test_write_parse_error_suggests_chunked_writing(tmp_path):
+    executor = ToolExecutor(
+        ToolRegistry([WriteFileTool(Workspace(tmp_path))])
+    )
+    call = ToolCall(
+        "bad", "write_file", {}, arguments_error="Unterminated string"
+    )
+    result = executor.execute(call, "run-truncated-write")
+    assert not result.success
+    assert "append_file" in result.output
+    assert "smaller first chunk" in result.output
 
 
 class CountingReadTool(EchoTool):
@@ -319,6 +401,59 @@ def test_empty_truncated_reply_is_retried_with_larger_budget(tmp_path):
         "cut off by the output token limit" in str(message.get("content", ""))
         for message in agent.messages
     )
+
+
+def test_truncated_tool_call_retries_with_larger_output_budget(tmp_path):
+    llm = EmptyReplyLLM([
+        # Some gateways report ``tool_calls`` even when the stream was cut at
+        # the output cap; the 4,096 completion tokens are the real evidence.
+        _malformed_response("truncated", finish_reason="tool_calls"),
+        _tool_response("ok", "echo", "recovered"),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
+    agent = Agent(llm, tools=[EchoTool()], workspace=tmp_path)
+    result = agent.run("write a big file")
+
+    assert result.output == "done"
+    assert result.stats.stop_reason == "completed"
+    # The malformed reply is retried with double the output budget, and that
+    # larger cap persists for the rest of the run so the next write can finish.
+    assert llm.calls == [None, 8_192, 8_192]
+    assert any(
+        "output-token limit" in str(message.get("content", ""))
+        for message in agent.messages
+    )
+
+
+def test_truncated_write_recovers_by_chunked_append(tmp_path):
+    llm = EmptyReplyLLM([
+        _malformed_response("truncated"),
+        LLMResponse(tool_calls=[
+            ToolCall("chunk-1", "write_file", {
+                "file_path": "big.css", "content": ".a { color: red; }\n",
+            })
+        ]),
+        LLMResponse(tool_calls=[
+            ToolCall("chunk-2", "append_file", {
+                "file_path": "big.css", "content": ".b { color: blue; }\n",
+            })
+        ]),
+        LLMResponse(content="done"),
+    ])
+    agent = Agent(
+        llm,
+        tools=[WriteFileTool(Workspace(tmp_path)), AppendFileTool(Workspace(tmp_path))],
+        workspace=tmp_path,
+    )
+    result = agent.run("write a long stylesheet")
+
+    assert result.output == "done"
+    assert result.stats.stop_reason == "completed"
+    assert (tmp_path / "big.css").read_text(encoding="utf-8") == (
+        ".a { color: red; }\n.b { color: blue; }\n"
+    )
+    # Every retry after the truncation keeps the doubled output budget.
+    assert llm.calls == [None, 8_192, 8_192, 8_192]
 
 
 def test_empty_reply_stops_with_visible_explanation(tmp_path):

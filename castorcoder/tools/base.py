@@ -44,39 +44,62 @@ class Tool(ABC):
         }
 
     def validate(self, arguments: dict) -> str | None:
-        """Perform cheap structural validation before calling Python code."""
+        """Perform cheap structural validation before calling Python code.
+
+        Nested objects are validated too.  ``multi_edit`` used to accept an
+        edit without ``new_string`` and silently delete the matched text.
+        """
 
         if not isinstance(arguments, dict):
             return "arguments must be an object"
-        required = self.parameters.get("required", [])
-        missing = [name for name in required if name not in arguments]
+        return self._validate_object(self.parameters, arguments, "")
+
+    _TYPES: dict[str, type | tuple[type, ...]] = {
+        "string": str,
+        "integer": int,
+        "number": (int, float),
+        "boolean": bool,
+        "object": dict,
+        "array": list,
+    }
+
+    def _validate_object(self, schema: dict, value: dict, label: str) -> str | None:
+        where = f"{label} " if label else ""
+        required = schema.get("required", [])
+        missing = [name for name in required if name not in value]
         if missing:
-            return f"missing required arguments: {', '.join(missing)}"
-        if self.parameters.get("additionalProperties") is False:
-            allowed = set(self.parameters.get("properties", {}))
-            extra = sorted(set(arguments) - allowed)
+            return f"{where}missing required arguments: {', '.join(missing)}"
+        if schema.get("additionalProperties") is False:
+            allowed = set(schema.get("properties", {}))
+            extra = sorted(set(value) - allowed)
             if extra:
-                return f"unexpected arguments: {', '.join(extra)}"
-        type_map = {
-            "string": str,
-            "integer": int,
-            "number": (int, float),
-            "boolean": bool,
-            "object": dict,
-            "array": list,
-        }
-        for name, value in arguments.items():
-            rule = self.parameters.get("properties", {}).get(name, {})
-            expected = rule.get("type")
-            python_type = type_map.get(expected)
-            if python_type and (
-                not isinstance(value, python_type)
-                or expected in {"integer", "number"} and isinstance(value, bool)
-            ):
-                return f"argument '{name}' must be {expected}"
-            if "enum" in rule and value not in rule["enum"]:
-                choices = ", ".join(map(str, rule["enum"]))
-                return f"argument '{name}' must be one of: {choices}"
+                return f"{where}unexpected arguments: {', '.join(extra)}"
+        for name, item in value.items():
+            rule = schema.get("properties", {}).get(name, {})
+            error = self._validate_value(rule, item, f"argument '{name}'")
+            if error:
+                return error
+        return None
+
+    def _validate_value(self, rule: dict, value, label: str) -> str | None:
+        expected = rule.get("type")
+        python_type = self._TYPES.get(expected)
+        if python_type and (
+            not isinstance(value, python_type)
+            or expected in {"integer", "number"} and isinstance(value, bool)
+        ):
+            return f"{label} must be {expected}"
+        if "enum" in rule and value not in rule["enum"]:
+            choices = ", ".join(map(str, rule["enum"]))
+            return f"{label} must be one of: {choices}"
+        if expected == "object" and isinstance(value, dict):
+            return self._validate_object(rule, value, label)
+        items = rule.get("items")
+        if expected == "array" and isinstance(items, dict):
+            for index, item in enumerate(value):
+                error = self._validate_value(items, item, f"{label}[{index}]")
+                if error:
+                    return error
         return None
 
 

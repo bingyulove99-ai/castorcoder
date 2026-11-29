@@ -1432,8 +1432,11 @@ def _classify_failure(
     if not changed:
         # A completion that hit max_tokens never got the chance to emit its
         # tool call; counting that as "model declined to edit" would blame the
-        # model for a harness budget.
-        return "truncated" if finish_reason == "length" else "no_edit"
+        # model for a harness budget.  ``tool_arguments`` means the tool call
+        # was emitted but its JSON was cut off, which is the same budget issue.
+        if finish_reason == "length" or stop_reason == "tool_arguments":
+            return "truncated"
+        return "no_edit"
     if verify_ok:
         return ""
     if "TimeoutError" in output:

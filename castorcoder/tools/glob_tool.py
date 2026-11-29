@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import fnmatch
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
+from ._globs import glob_match
 from .base import WorkspaceTool
 
 _SKIP_DIRS = {
@@ -66,26 +66,23 @@ class GlobTool(WorkspaceTool):
             hits.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
             total = len(hits)
             shown = hits[:100]
-            lines = [self.workspace.relative(hit) for hit in shown]
+            lines = [self.workspace.relative(hit).replace("\\", "/") for hit in shown]
             result = "\n".join(lines)
             if total > 100:
                 result += f"\n... ({total} matches, showing first 100)"
-            return result or "No files matched."
+            if result:
+                return result
+            # An empty result is the most common dead end: say what was
+            # searched so the model can widen the pattern instead of retrying
+            # the same one.
+            return (
+                f"No files matched {pattern!r} under {path!r}. "
+                "Dependency/build folders are skipped; try a broader pattern "
+                "such as '**/*' or search another directory."
+            )
         except Exception as exc:
             return f"Error: {exc}"
 
     @staticmethod
     def _matches(relative: str, name: str, pattern: str) -> bool:
-        if "/" not in pattern and "**" not in pattern:
-            return fnmatch.fnmatch(name, pattern)
-        path = PurePosixPath(relative)
-        try:
-            if path.match(pattern):
-                return True
-            # ``**/`` should also match a top-level file (pathlib's matcher
-            # requires one directory component in some Python versions).
-            if pattern.startswith("**/"):
-                return path.match(pattern[3:])
-            return False
-        except ValueError:
-            return fnmatch.fnmatch(relative, pattern)
+        return glob_match(relative, name, pattern)

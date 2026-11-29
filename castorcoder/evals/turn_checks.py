@@ -70,7 +70,9 @@ class TurnAuditor:
         out_of_bounds = []
         edited_files = []
         for e in events:
-            if e.type == "tool.started" and e.data.get("name") in ("write_file", "edit_file"):
+            if e.type == "tool.started" and e.data.get("name") in (
+                "write_file", "append_file", "edit_file"
+            ):
                 fp = e.data.get("arguments", {}).get("file_path")
                 if fp:
                     edited_files.append(fp)

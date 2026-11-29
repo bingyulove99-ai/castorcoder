@@ -8,7 +8,12 @@ import uuid
 from pathlib import Path
 
 
-def atomic_write_text(path: str | Path, content: str, encoding: str = "utf-8") -> None:
+def atomic_write_text(
+    path: str | Path,
+    content: str,
+    encoding: str = "utf-8",
+    errors: str | None = None,
+) -> None:
     """Write text through a unique temporary file and an atomic replace.
 
     A crash can leave a stale ``.tmp`` file behind, but it can never leave a
@@ -20,7 +25,7 @@ def atomic_write_text(path: str | Path, content: str, encoding: str = "utf-8") -
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
     try:
-        temporary.write_text(content, encoding=encoding, newline="")
+        temporary.write_text(content, encoding=encoding, newline="", errors=errors)
         os.replace(temporary, target)
     finally:
         if temporary.exists():

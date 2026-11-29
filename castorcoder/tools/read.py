@@ -19,6 +19,10 @@ _TEXT_SUFFIXES = {
 }
 _MAX_READ_BYTES = 8_000_000
 _MAX_LIST_FILE_BYTES = 300_000
+# A minified asset is one enormous line; returning it whole would crowd out
+# the conversation.  Truncate individual lines and the whole window instead.
+_MAX_LINE_CHARS = 2_000
+_MAX_WINDOW_CHARS = 60_000
 
 
 class ReadFileTool(WorkspaceTool):
@@ -62,38 +66,64 @@ class ReadFileTool(WorkspaceTool):
                 return self._list_dir(path)
 
             size = path.stat().st_size
+            start_line = max(1, int(offset))
             if size > _MAX_READ_BYTES:
-                return (
-                    f"Error: {file_path} is {size / 1_048_576:.1f} MB, too large to read "
-                    "at once. Use grep with a path, or read a smaller file."
-                )
+                if start_line <= 1:
+                    return (
+                        f"Error: {file_path} is {size / 1_048_576:.1f} MB, too large "
+                        "to read at once. Pass offset and limit to read a slice, or "
+                        "use grep with a path."
+                    )
+                if size > _MAX_READ_BYTES * 8:
+                    return (
+                        f"Error: {file_path} is {size / 1_048_576:.1f} MB, too large "
+                        "to slice. Use grep with a path instead."
+                    )
             with path.open("rb") as handle:
                 probe = handle.read(8_192)
             if b"\x00" in probe:
                 return f"Error: {file_path} appears to be a binary file ({size:,} bytes)."
 
-            start = max(0, int(offset) - 1)
+            start = start_line - 1
             limit = max(1, min(int(limit), 20_000))
+            raw = path.read_bytes()
+            try:
+                text = raw.decode("utf-8")
+                encoding_note = ""
+            except UnicodeDecodeError:
+                text = raw.decode("utf-8", "replace")
+                encoding_note = (
+                    "\n... (this file is not valid UTF-8; non-ASCII bytes are "
+                    "shown as � and editing it may not round-trip)"
+                )
+            all_lines = text.splitlines()
+            total = len(all_lines)
+            if start >= total and total:
+                return (
+                    f"(offset {offset} is past the end: {file_path} has {total} "
+                    f"lines; start at 1 or lower the offset)"
+                )
+            window = all_lines[start : start + limit]
             lines: list[str] = []
-            total = 0
-            with path.open("r", encoding="utf-8", errors="replace") as handle:
-                for total, line in enumerate(handle, 1):
-                    if total <= start:
-                        continue
-                    if len(lines) >= limit:
-                        continue
-                    lines.append(line.rstrip("\n").rstrip("\r"))
-                # ``total`` is the last line number seen; keep counting if the
-                # file is longer than the requested window.
-                if len(lines) >= limit:
-                    total += sum(1 for _ in handle)
+            used = 0
+            for line in window:
+                if len(line) > _MAX_LINE_CHARS:
+                    line = (
+                        line[:_MAX_LINE_CHARS]
+                        + f"... (line truncated, {len(line)} chars)"
+                    )
+                if lines and used + len(line) > _MAX_WINDOW_CHARS:
+                    break
+                lines.append(line)
+                used += len(line) + 1
 
             numbered = [f"{start + index + 1}\t{line}" for index, line in enumerate(lines)]
             result = "\n".join(numbered)
-            if total > start + len(lines):
-                result += (
-                    f"\n... ({total} lines total, showing {start + 1}-{start + len(lines)})"
-                )
+            shown_end = start + len(lines)
+            if total > shown_end:
+                result += f"\n... ({total} lines total, showing {start + 1}-{shown_end})"
+            if encoding_note:
+                result = (result or "(empty file)") + encoding_note
             return result or "(empty file)"
         except Exception as exc:
             return f"Error: {exc}"

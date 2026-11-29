@@ -26,25 +26,35 @@ def system_prompt(
         else ""
     )
     task_rule = (
-        "2. For work with three or more meaningful steps, maintain a task board and keep one item in progress."
+        "3. For work with three or more meaningful steps, maintain a task board and keep one item in progress."
         if "task_board" in tool_names
-        else "2. For multi-step work, reason in a clear dependency order."
+        else "3. For multi-step work, reason in a clear dependency order."
     )
+    large_write_rule = ""
+    if "append_file" in tool_names:
+        large_write_rule = (
+            "\n14. Keep every tool call inside the output-token budget. When a "
+            "file is longer than about 200 lines, write the first chunk with "
+            "`write_file`, then append the remaining chunks with `append_file`. "
+            "A reply that gets cut off loses the whole tool call."
+        )
+    next_rule = 15 if large_write_rule else 14
     harness_rules = ""
     if "work_item" in tool_names:
         harness_rules += (
-            "\n14. For substantial work, create one `work_item` and report its "
-            "progress; use `ready` only after review and verification, and "
-            "`blocked`/`failed` only when a person must act. Ask a decision "
+            f"\n{next_rule}. For substantial work, create one `work_item` and "
+            "report its progress; use `ready` only after review and verification, "
+            "and `blocked`/`failed` only when a person must act. Ask a decision "
             "through `work_item` action=ask instead of guessing. Inferred work "
             "must name an enabled autonomy rule; `auto` is not a blanket "
             "permission. Use `work_item` action=dispatch for an isolated worker."
         )
+        next_rule += 1
     if "background_job" in tool_names:
         harness_rules += (
-            "\n15. Run long commands with `background_job` and continue or end "
-            "the turn; do not poll. Their result is delivered at the start of "
-            "a later turn."
+            f"\n{next_rule}. Run long commands with `background_job` and continue "
+            "or end the turn; do not poll. Their result is delivered at the start "
+            "of a later turn."
         )
 
     prompt = f"""\
@@ -77,7 +87,7 @@ Complete the requested outcome by inspecting evidence, using tools, and verifyin
 10. If a genuine ambiguity blocks progress, use `ask_user` once instead of trying several interpretations.
 11. Run the smallest relevant verification after edits, then broader checks when risk warrants it.
 12. Report the outcome, verification, and any unresolved risk concisely.
-13. Once the requested outcome is verified, stop calling tools and finish with that summary. Do not keep exploring, re-reading the same files, or polishing beyond the request.{harness_rules}
+13. Once the requested outcome is verified, stop calling tools and finish with that summary. Do not keep exploring, re-reading the same files, or polishing beyond the request.{large_write_rule}{harness_rules}
 """
     if instructions:
         prompt += f"\n# Project instructions\n{instructions}\n"

@@ -14,7 +14,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-438%20passed-brightgreen.svg)](#验证与实测)
+[![Tests](https://img.shields.io/badge/tests-480%20passed-brightgreen.svg)](#验证与实测)
 [![Coverage](https://img.shields.io/badge/coverage-81%25-brightgreen.svg)](#验证与实测)
 [![Version](https://img.shields.io/badge/version-1.3.0-informational.svg)](CHANGELOG.md)
 
@@ -40,6 +40,7 @@
 - [SuperAgent 工单与后台任务](#superagent-工作项与后台任务)
 - [开发者驾驶舱](#开发者驾驶舱)
 - [确定性工作流与发布门禁](#确定性工作流与发布门禁)
+- [工具健壮性调优](#工具健壮性调优)
 - [作为 Python 库使用](#作为-python-库使用)
 - [架构说明](#架构说明)
 - [验证与实测](#验证与实测)
@@ -1057,6 +1058,61 @@ castorcoder gate
 
 ---
 
+## 工具健壮性调优
+
+工具是 Agent 唯一能改变世界的手。模型再强，只要 `glob` 返回空、`bash` 卡住或 `edit_file` 悄悄改写坏文件，任务就会在半路失败。本项目用“真实轨迹 → 最小复现 → 修复 + 回归测试 → 再跑真实任务”的闭环来调优工具层，而不是只靠读代码推测。
+
+### 调优方法
+
+1. **从真实轨迹找证据**：读取 `.castorcoder/traces/*.jsonl` 与 `.castorcoder/sessions/*.json` 中的 `tool.started` / `tool.completed`、`stop_reason`、`completion_tokens`，定位“工具返回了、任务却没进展”的具体轮次。
+2. **压成最小复现**：每个问题都写成一个不联网的 pytest（`tmp_path` + 真实工具实例），先复现失败，再修到通过。
+3. **在工具边界给出下一步**：错误信息必须告诉模型该怎么改（换更宽的通配符、复制正确的文本区域、使用可用的 shell），而不是只说“失败”。
+4. **真实端点复跑**：用 OpenAI 兼容端点跑一个覆盖读、改、删目录、跑测试的多工具任务，确认没有新增死路。API Key 只从环境变量读取，不写进任何文件。
+5. **回收证据**：调优用的临时工作区、轨迹和日志在结束后删除，不留在仓库里。
+
+### 已修复的典型死路
+
+| 现象 | 根因 | 修复 | 回归测试 |
+|---|---|---|---|
+| 写大文件三次后被 `loop_guard` 终止 | 输出被 `max_tokens` 截断，解析失败统一变成 `{}`，三次不同请求指纹相同 | 截断调用不参与循环判定；首次截断后翻倍输出预算并保持；新增 `append_file` 分块写入 | `test_malformed_tool_calls_are_not_treated_as_a_loop` 等 |
+| `glob('stale_dir/**/*')` 返回 No files matched | `pathlib.PurePath.match` 把 `**` 当作单层目录 | 统一 glob 翻译器，`**` 匹配零层或多层；`grep` 的 `include` 复用同一实现 | `test_glob_double_star_matches_zero_or_more_directories` |
+| `ls` 在 Git Bash 下报 msys fatal error | 沙箱里 bash 能启动，但外部 coreutils 无法创建命名对象 | 识别 shell 运行时故障并自动改用 cmd/PowerShell 重试；常见 POSIX 命令翻译为原生等价物 | `test_posix_mutations_translate_when_bash_is_broken` |
+| `rm -rf build` 被安全策略一刀切拦截 | 旧规则只要出现 `rm -rf` 就 Blocked | 改为按工作区边界判断：允许清理工作区内目录，仍拦截 `/`、`~`、`..`、通配符和工作区根 | `test_bash_allows_workspace_cleanup` / `test_bash_blocks_recursive_deletes_outside_workspace` |
+| 命令等待交互输入，直到 120s 超时 | 子进程继承了可交互 stdin | `stdin=DEVNULL`，交互式提示立即失败并说明原因 | 手工复跑 |
+| `edit_file` 把非 UTF-8 文件改成乱码 | 读取用 `errors="replace"`，写回时替换字符覆盖原字节 | 读写改用 `surrogateescape`，未改动的字节原样保留；`read_file` 明示编码问题 | `test_edit_preserves_non_utf8_bytes` |
+| `multi_edit` 缺 `new_string` 时静默删除代码 | 嵌套参数没有校验，`edit.get("new_string", "")` 变成删除 | 递归 JSON Schema 校验 + 逐条编辑字段检查 | `test_multi_edit_rejects_an_edit_without_new_string` |
+| `edit_file` 找不到 `old_string` 后反复试错 | 只返回 not found 和文件开头 | 返回最相近的带行号区域，并提示去掉 `read_file` 的行号前缀；增加缩进容错匹配 | `test_edit_not_found_shows_the_closest_region` / `test_edit_matches_across_wrong_indentation` |
+| 单行 5 万字符的压缩文件挤爆上下文；offset 越界显示 “(empty file)”；超大文件完全无法读取 | 只按行数限制；越界没有单独分支；大小检查挡住了带 offset 的切片 | 单行 2000 字符、单次 6 万字符上限；越界时报告总行数；超大文件仍可用 offset/limit 读取切片 | `test_read_truncates_an_enormous_line` / `test_read_offset_past_end_reports_total_lines` / `test_read_huge_file_still_allows_offset_slices` |
+| Windows 下 Python 输出中文变成乱码 | 子进程管道按 OEM 代码页解码 | 只有 bash 路径统一 UTF-8；cmd/PowerShell 保持本地代码页解码，避免二次错位 | 手工复跑 |
+
+### 复现与验证
+
+```bash
+# 工具层回归（不联网）
+python -m pytest tests/test_tools.py -q
+
+# 全量回归
+python -m pytest -q
+
+# 真实模型多工具任务
+export CASTORCODER_API_KEY=...          # 只从环境变量读取
+export CASTORCODER_BASE_URL=https://your-gateway.example.com/v1
+export CASTORCODER_MODEL=deepseek-flash
+python -m castorcoder -w /path/to/sandbox \
+  -p "修复失败的测试、补一个函数、删除过期目录，并跑通 pytest" \
+  --no-web --no-memory --no-index
+```
+
+### 新增工具时的检查清单
+
+- 失败信息是否告诉模型**下一步怎么做**，而不只是“错了”？
+- 路径、编码、换行、空文件、超大文件、越界 offset 是否有明确行为？
+- `risk`、`parallel_safe`、`cacheable` 是否与真实副作用一致？
+- 返回内容会不会被工具输出上限截断？需要分块的写操作是否提供了 `append_file` 这类入口？
+- 参数 schema 是否覆盖嵌套结构，非法形状能否在执行前被拒绝？
+
+---
+
 ## 作为 Python 库使用
 
 ### 基础 Agent
@@ -1240,10 +1296,11 @@ flowchart LR
 
 | 检查项 | 结果 |
 |---|---|
-| 自动化测试 | **438 passed** |
+| 自动化测试 | **480 passed**（其中工具层回归 50 项） |
 | 分支覆盖率 | **81%**（CI 门槛 80%） |
 | 静态检查 | `ruff check` 通过 |
 | 编译检查 | `compileall` 通过 |
+| 真实模型工具探针 | 多工具任务（读改删目录 + pytest）一次通过，13 轮 / 21 次调用 |
 | 时间检索基准 | 两版本文档上 Recall@5：TimelyRAG **100%**、仅工作树基线 **50%** |
 | CI 矩阵 | Ubuntu / macOS / Windows × Python 3.10–3.13 |
 

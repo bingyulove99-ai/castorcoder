@@ -43,7 +43,10 @@ class ChangeTracker:
 
     def record(self, path: Path, before: str | None, after: str) -> None:
         def digest(value: str) -> str:
-            return hashlib.sha256(value.encode("utf-8")).hexdigest()
+            # surrogates represent raw non-UTF-8 bytes; hash them as bytes.
+            return hashlib.sha256(
+                value.encode("utf-8", "surrogateescape")
+            ).hexdigest()
 
         with self._lock:
             existing = self._changes.get(str(path))
@@ -108,12 +111,14 @@ _changed_files: set[str] = set()
 def _reader(path: Path) -> str:
     # newline="" preserves CRLF; universal-newline translation here would
     # silently rewrite every Windows file to LF on the next edit.
-    with path.open("r", encoding="utf-8", errors="replace", newline="") as handle:
+    # surrogateescape keeps non-UTF-8 bytes intact: reading with "replace"
+    # and writing back would silently replace them with U+FFFD.
+    with path.open("r", encoding="utf-8", errors="surrogateescape", newline="") as handle:
         return handle.read()
 
 
 def _write(path: Path, content: str) -> None:
-    atomic_write_text(path, content)
+    atomic_write_text(path, content, errors="surrogateescape")
 
 
 def _line_numbers(content: str, needle: str, limit: int = 5) -> str:
@@ -131,17 +136,35 @@ def _line_numbers(content: str, needle: str, limit: int = 5) -> str:
     return ", ".join(lines)
 
 
-def _nearest_block(content: str, needle: str) -> str:
-    """A short diagnostic when the exact text is absent."""
+def _nearest_block(content: str, needle: str, *, context: int = 3) -> str:
+    """Show the file region that most resembles ``needle``.
 
-    first = next((line.strip() for line in needle.splitlines() if line.strip()), needle)
-    if not first:
+    A bare "not found" makes the model guess at whitespace until the round
+    budget runs out.  Returning numbered surrounding lines lets it copy a
+    string that actually exists.
+    """
+
+    wanted = [line.strip() for line in needle.splitlines() if line.strip()]
+    if not wanted:
         return ""
-    candidates = [line for line in content.splitlines() if line.strip()]
-    close = difflib.get_close_matches(first, candidates, n=2, cutoff=0.55)
-    if not close:
+    lines = content.splitlines()
+    best_line, best_score = 0, 0.0
+    for index, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        for candidate in wanted[:4]:
+            score = difflib.SequenceMatcher(None, candidate, stripped).ratio()
+            if score > best_score:
+                best_line, best_score = index, score
+    if best_score < 0.6 or best_line == 0:
         return ""
-    return "Nearest lines: " + " | ".join(item[:120] for item in close)
+    start = max(1, best_line - context)
+    end = min(len(lines), best_line + context)
+    region = "\n".join(
+        f"{number}\t{lines[number - 1][:200]}" for number in range(start, end + 1)
+    )
+    return f"Closest region ({start}-{end}):\n{region}"
 
 
 def _tolerant_pattern(needle: str) -> re.Pattern | None:
@@ -157,25 +180,57 @@ def _tolerant_pattern(needle: str) -> re.Pattern | None:
         return None
 
 
+def _indent_tolerant_pattern(needle: str) -> re.Pattern | None:
+    """Match the same lines when only the indentation depth differs.
+
+    Models routinely copy a snippet from a nested block without its leading
+    whitespace (or with one level too many).  The replacement starts at the
+    beginning of the line, so ``new_string`` keeps whatever indentation the
+    model wrote.
+    """
+
+    lines = needle.splitlines()
+    if not lines or not any(line.strip() for line in lines):
+        return None
+    body = r"(?:\r?\n)[ \t]*".join(re.escape(line.strip()) + r"[ \t]*" for line in lines)
+    try:
+        return re.compile(r"(?m)^[ \t]*" + body)
+    except re.error:
+        return None
+
+
 @dataclass
 class _Match:
     count: int
     tolerant: bool = False
     start: int = -1
     end: int = -1
+    mode: str = "exact"  # exact | whitespace | indentation
 
 
 def _find(content: str, needle: str) -> _Match:
     count = content.count(needle) if needle else 0
     if count:
         return _Match(count=count)
-    pattern = _tolerant_pattern(needle)
-    if pattern is None:
-        return _Match(count=0)
-    matches = list(pattern.finditer(content))
-    if len(matches) == 1:
-        return _Match(count=1, tolerant=True, start=matches[0].start(), end=matches[0].end())
-    return _Match(count=len(matches), tolerant=True)
+    for mode, builder in (
+        ("whitespace", _tolerant_pattern),
+        ("indentation", _indent_tolerant_pattern),
+    ):
+        pattern = builder(needle)
+        if pattern is None:
+            continue
+        matches = list(pattern.finditer(content))
+        if len(matches) == 1:
+            return _Match(
+                count=1,
+                tolerant=True,
+                start=matches[0].start(),
+                end=matches[0].end(),
+                mode=mode,
+            )
+        if matches:
+            return _Match(count=len(matches), tolerant=True, mode=mode)
+    return _Match(count=0)
 
 
 def _newline_style(content: str) -> str:
@@ -199,7 +254,12 @@ def _apply_edit(
     match = _find(content, old_string)
     if match.count == 0:
         hint = _nearest_block(content, old_string)
-        error = f"old_string not found in the file. {hint}".strip()
+        error = (
+            "old_string not found in the file. "
+            "If you copied it from read_file, drop the leading "
+            "'123<TAB>' line numbers. "
+            f"{hint}"
+        ).strip()
         return None, "", error
     if match.count > 1 and not replace_all:
         where = _line_numbers(content, old_string)
@@ -218,13 +278,20 @@ def _apply_edit(
         replacement = new_string
         if style == "\r\n":
             replacement = new_string.replace("\r\n", "\n").replace("\n", "\r\n")
-        pattern = _tolerant_pattern(old_string)
+        pattern = (
+            _tolerant_pattern(old_string)
+            if match.mode == "whitespace"
+            else _indent_tolerant_pattern(old_string)
+        )
         if replace_all and pattern is not None:
             new_content, replaced = pattern.subn(lambda _m: replacement, content)
-            note = f" ({replaced} occurrences replaced, tolerant match)"
+            note = f" ({replaced} occurrences replaced, {match.mode} match)"
         else:
             new_content = content[: match.start] + replacement + content[match.end :]
-            note = " (matched while ignoring trailing whitespace/line endings)"
+            if match.mode == "indentation":
+                note = " (matched while ignoring indentation)"
+            else:
+                note = " (matched while ignoring trailing whitespace/line endings)"
     else:
         replacement = new_string
         if style == "\r\n" and "\r\n" not in old_string and "\r\n" not in new_string:
@@ -313,8 +380,11 @@ class EditFileTool(WorkspaceTool):
                 content, old_string, new_string, bool(replace_all)
             )
             if error:
-                preview = content[:500] + ("..." if len(content) > 500 else "")
-                return f"Error: {error}\nFile starts with:\n{preview}"
+                message_text = f"Error: {error}"
+                if "Closest region" not in error:
+                    preview = content[:500] + ("..." if len(content) > 500 else "")
+                    message_text += f"\nFile starts with:\n{preview}"
+                return message_text
             if new_content is None:
                 return message or "No change applied."
             if new_content == content:
@@ -379,8 +449,21 @@ class MultiEditTool(WorkspaceTool):
             for index, edit in enumerate(edits, 1):
                 if not isinstance(edit, dict):
                     return f"Error: edit {index} must be an object"
-                old = edit.get("old_string", "")
-                new = edit.get("new_string", "")
+                unknown = sorted(set(edit) - {"old_string", "new_string", "replace_all"})
+                if unknown:
+                    return (
+                        f"Error: edit {index} has unknown keys: {', '.join(unknown)}. "
+                        "Each edit accepts old_string, new_string and replace_all."
+                    )
+                old = edit.get("old_string")
+                new = edit.get("new_string")
+                if not isinstance(old, str) or not isinstance(new, str):
+                    # Defaulting a missing new_string to "" would delete code
+                    # silently; refuse the whole batch instead.
+                    return (
+                        f"Error: edit {index} needs string old_string and new_string; "
+                        "no changes written."
+                    )
                 updated, message, error = _apply_edit(
                     content, old, new, bool(edit.get("replace_all", False))
                 )

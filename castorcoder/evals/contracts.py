@@ -338,7 +338,10 @@ def audit_process(
     if spec.forbid_path_escape and root is not None:
         escapes: list[str] = []
         blocked: list[str] = []
-        mutating = {"write_file", "edit_file", "multi_edit", "read_file", "glob", "grep"}
+        mutating = {
+            "write_file", "append_file", "edit_file", "multi_edit",
+            "read_file", "glob", "grep",
+        }
         for call in calls:
             if call["name"] not in mutating:
                 continue

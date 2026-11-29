@@ -2,6 +2,46 @@
 
 本文件记录 CastorCoder 的用户可见变化。格式参考 Keep a Changelog，版本号遵循语义化版本。
 
+## 未发布
+
+### 修复
+
+- 修复超长 `write_file` 被输出上限截断后误触发 `loop_guard` 的问题：
+  - 截断/非法工具参数不再计入“批次指纹”“单调用连发”和“同失败重放”，不会把三次真实重试
+    误判为死循环。
+  - 首次截断时自动把输出预算翻倍（最高 32,768），并向模型注入可执行的恢复提示。
+  - 连续 3 轮仍无法解析参数时以新的 `tool_arguments` 停止原因退出，驾驶舱同步展示
+    “工具参数截断”。
+- 新增 `append_file` 工具：大文件先用 `write_file` 写入首个分块，再用 `append_file` 追加，
+  每个回复都能控制在输出上限内；`write_file` 的解析失败信息会直接给出该方案。
+- 只读空转提示不再把 `task_board` / `ask_user` 等有状态工具算作“阅读”，避免在正常规划阶段
+  提前催促。
+- 轨迹事件 `llm.completed` 新增 `finish_reason`，截断类问题可以直接从 trace 定位。
+
+### 工具健壮性
+
+- `glob` 改用统一的 glob 翻译器，`**` 现在匹配零层或多层目录：
+  `stale_dir/**/*`、`src/**/*.ts` 不再返回空结果；`grep` 的 `include` 复用同一实现。
+  空结果会附带“换更宽模式”的提示。
+- `bash` 的工作区分支新增 shell 自愈：Git Bash 能启动但外部 coreutils 报 msys 运行时错误时，
+  自动改用 cmd/PowerShell 重试；`ls`、`cat`、`rm`、`mkdir`、`cp`、`mv`、`head`、`tail`、
+  `wc -l` 等常见命令有原生等价物。
+- `rm -rf build` 这类工作区内清理不再被一刀切拦截；`/`、`~`、`..`、通配符、工作区根和
+  工作区外路径仍然拦截。
+- `bash` 子进程使用 `stdin=DEVNULL`，交互式命令不再卡满超时；bash 路径统一 UTF-8 解码，
+  cmd/PowerShell 保持本地代码页，避免 Windows 中文输出乱码。
+- `edit_file` / `write_file` 使用 `surrogateescape` 读写，非 UTF-8 文件不再被替换字符静默
+  改坏；`read_file` 会明确提示文件不是 UTF-8。
+- `multi_edit` 的嵌套参数纳入 JSON Schema 校验：缺少 `new_string`、未知字段会在执行前被拒绝，
+  不再静默删除代码。
+- `edit_file` 找不到 `old_string` 时返回最相近的带行号区域，并提示去掉 `read_file` 的
+  行号前缀；新增缩进容错匹配，模型缩进写错时仍能命中。
+- `read_file` 增加单行 2000 字符、单次 6 万字符上限；offset 越界时报告文件总行数而不是
+  “(empty file)”；超过 8 MB 的文件仍可通过 offset/limit 读取切片。
+- `bash` 递归删除改为按工作区边界判断，同时覆盖 `--recursive`、`-R`、变量展开与
+  `find -delete` 等绕过写法。
+- README 新增“工具健壮性调优”章节，记录调优方法、已修复死路与新增工具的检查清单。
+
 ## 1.4.0
 
 ### 工业级评测系统

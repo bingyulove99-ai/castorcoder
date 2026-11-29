@@ -25,6 +25,9 @@ class AskUserTool(Tool):
     )
     risk = "read"
     parallel_safe = False
+    # Asking the user is a side effect; replaying a cached answer would silently
+    # skip a question the model still needs answered.
+    cacheable = False
     timeout_s = None
     parameters = {
         "type": "object",

@@ -744,12 +744,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   const STOP_LABELS = {
     completed: '正常完成', final: '正常完成', success: '正常完成',
     max_rounds: '达到轮次上限', loop_guard: '循环保护', cost_budget: '达到成本预算',
-    cancelled: '已取消', tool_errors: '工具连续失败', error: '异常终止',
+    cancelled: '已取消', tool_errors: '工具连续失败', tool_arguments: '工具参数截断',
+    error: '异常终止',
   };
   const STOP_TONES = {
     completed: 'ok', final: 'ok', success: 'ok',
     max_rounds: 'warn', loop_guard: 'warn', cost_budget: 'warn', cancelled: 'warn',
-    tool_errors: 'crit', error: 'crit',
+    tool_arguments: 'warn', tool_errors: 'crit', error: 'crit',
   };
   const KIND_LABELS = {
     episode: '历史片段', decision: '决策', convention: '约定',

@@ -894,6 +894,8 @@ class Agent:
         read_only_rounds = 0
         nudged = False
         empty_retries = 0
+        malformed_rounds = 0
+        raised_output_budget: int | None = None
         request_max_tokens: int | None = None
         max_tokens_rejected = False
         mutation_epoch = 0
@@ -930,6 +932,15 @@ class Agent:
                     "round": round_index,
                     "context_tokens_estimate": estimate_tokens(self._full_messages()),
                 }))
+                # Once a truncated tool call proved that the configured output
+                # cap is too small, keep the larger budget for the rest of the
+                # run instead of dropping back and truncating the next write.
+                if (
+                    request_max_tokens is None
+                    and raised_output_budget is not None
+                    and not max_tokens_rejected
+                ):
+                    request_max_tokens = raised_output_budget
                 llm_started = time.perf_counter()
                 chat_kwargs = {
                     "messages": self._full_messages(),
@@ -972,6 +983,7 @@ class Agent:
                     "duration_ms": round((time.perf_counter() - llm_started) * 1000, 3),
                     "prompt_tokens": response.prompt_tokens,
                     "completion_tokens": response.completion_tokens,
+                    "finish_reason": response.finish_reason or "",
                     "reasoning_chars": len(getattr(response, "reasoning_content", "") or ""),
                     "tool_calls": len(response.tool_calls),
                 }))
@@ -1032,53 +1044,102 @@ class Agent:
                 # Checkpoint #2: tool calls are persisted before execution, so
                 # a long or killed tool can be repaired on resume.
                 self._checkpoint(run_id, "running")
-                fingerprint = json.dumps(
-                    [(call.name, call.arguments) for call in response.tool_calls],
-                    sort_keys=True,
-                    default=str,
-                )
-                repeated_count = repeated_count + 1 if fingerprint == repeated_fingerprint else 1
-                repeated_fingerprint = fingerprint
-                if repeated_count >= 3:
-                    for call in response.tool_calls:
-                        self.messages.append({
-                            "role": "tool",
-                            "tool_call_id": call.id,
-                            "content": "Error: identical tool-call batch repeated three times; loop guard stopped execution.",
-                        })
-                    stats.stop_reason = "loop_guard"
-                    output = "(stopped: repeated tool-call loop detected)"
-                    self.messages.append({"role": "assistant", "content": output})
-                    break
+                malformed_calls = [
+                    call
+                    for call in response.tool_calls
+                    if getattr(call, "arguments_error", None)
+                ]
+                if malformed_calls:
+                    # A truncated or invalid tool call is a transport failure,
+                    # not a repeated action.  The LLM layer stores every failed
+                    # parse as ``{}``, so three genuine retries would look
+                    # identical to the batch fingerprint and trip the loop
+                    # guard before the model can recover.  Track them on a
+                    # separate budget instead.
+                    # Only a fully malformed batch is a dead end; when some
+                    # calls parsed, the model is still making progress and the
+                    # retry budget should not expire.
+                    malformed_rounds = (
+                        malformed_rounds + 1
+                        if len(malformed_calls) == len(response.tool_calls)
+                        else 0
+                    )
+                    truncated_reply = self._reply_was_truncated(response)
+                    if (
+                        truncated_reply
+                        and not max_tokens_rejected
+                        and raised_output_budget is None
+                    ):
+                        raised_output_budget = self._larger_output_budget()
+                        request_max_tokens = raised_output_budget
+                    self.event_bus.emit(AgentEvent(
+                        "llm.truncated_tool_call", run_id, data={
+                            "round": round_index,
+                            "count": len(malformed_calls),
+                            "tools": sorted({call.name for call in malformed_calls}),
+                            "finish_reason": response.finish_reason or "",
+                            "completion_tokens": response.completion_tokens,
+                            "retry_max_tokens": request_max_tokens,
+                        },
+                    ))
+                else:
+                    malformed_rounds = 0
+                    fingerprint = json.dumps(
+                        [(call.name, call.arguments) for call in response.tool_calls],
+                        sort_keys=True,
+                        default=str,
+                    )
+                    repeated_count = (
+                        repeated_count + 1
+                        if fingerprint == repeated_fingerprint
+                        else 1
+                    )
+                    repeated_fingerprint = fingerprint
+                    if repeated_count >= 3:
+                        for call in response.tool_calls:
+                            self.messages.append({
+                                "role": "tool",
+                                "tool_call_id": call.id,
+                                "content": "Error: identical tool-call batch repeated three times; loop guard stopped execution.",
+                            })
+                        stats.stop_reason = "loop_guard"
+                        output = "(stopped: repeated tool-call loop detected)"
+                        self.messages.append({"role": "assistant", "content": output})
+                        break
 
-                # Replay of the same call across rounds (usually an edit that
-                # keeps failing) is the other common dead loop.  Count each
-                # signature by round; a signature absent from a round resets.
-                round_signatures = [self._signature(call) for call in response.tool_calls]
-                for signature in list(signature_streaks):
-                    if signature not in round_signatures:
-                        signature_streaks[signature] = 0
-                for signature in round_signatures:
-                    signature_streaks[signature] = signature_streaks.get(signature, 0) + 1
-                max_streak = max(
-                    (signature_streaks[signature] for signature in round_signatures),
-                    default=0,
-                )
-                if max_streak >= 4:
-                    for call in response.tool_calls:
-                        self.messages.append({
-                            "role": "tool",
-                            "tool_call_id": call.id,
-                            "content": (
-                                "Error: this exact call has been repeated four times. "
-                                "The loop guard stopped the run. Change the approach, "
-                                "inspect the previous error, or ask the user."
-                            ),
-                        })
-                    stats.stop_reason = "loop_guard"
-                    output = "(stopped: repeated identical tool call)"
-                    self.messages.append({"role": "assistant", "content": output})
-                    break
+                    # Replay of the same call across rounds (usually an edit
+                    # that keeps failing) is the other common dead loop.  Count
+                    # each signature by round; a signature absent from a round
+                    # resets.
+                    round_signatures = [
+                        self._signature(call) for call in response.tool_calls
+                    ]
+                    for signature in list(signature_streaks):
+                        if signature not in round_signatures:
+                            signature_streaks[signature] = 0
+                    for signature in round_signatures:
+                        signature_streaks[signature] = (
+                            signature_streaks.get(signature, 0) + 1
+                        )
+                    max_streak = max(
+                        (signature_streaks[signature] for signature in round_signatures),
+                        default=0,
+                    )
+                    if max_streak >= 4:
+                        for call in response.tool_calls:
+                            self.messages.append({
+                                "role": "tool",
+                                "tool_call_id": call.id,
+                                "content": (
+                                    "Error: this exact call has been repeated four times. "
+                                    "The loop guard stopped the run. Change the approach, "
+                                    "inspect the previous error, or ask the user."
+                                ),
+                            })
+                        stats.stop_reason = "loop_guard"
+                        output = "(stopped: repeated identical tool call)"
+                        self.messages.append({"role": "assistant", "content": output})
+                        break
 
                 for call in response.tool_calls:
                     if on_tool:
@@ -1089,6 +1150,12 @@ class Agent:
                 for index, call in enumerate(response.tool_calls):
                     tool = self.registry.get(call.name)
                     signature = self._signature(call)
+                    if getattr(call, "arguments_error", None):
+                        # Let the executor surface the parse error.  Blocking
+                        # it as a "repeated failure" would hide the real cause
+                        # and push the model back onto the same dead end.
+                        runnable.append((index, call))
+                        continue
                     cached = (
                         tool is not None
                         and tool.risk == "read"
@@ -1138,6 +1205,23 @@ class Agent:
                 # next model round or a later resume.
                 self._checkpoint(run_id, "running")
 
+                if malformed_calls:
+                    if malformed_rounds >= 3:
+                        stats.stop_reason = "tool_arguments"
+                        output = (
+                            "(stopped: tool-call arguments were incomplete three "
+                            "times; the reply is too large for one response. Split "
+                            "large writes into write_file plus append_file chunks.)"
+                        )
+                        self.messages.append({"role": "assistant", "content": output})
+                        break
+                    self.messages.append({
+                        "role": "user",
+                        "content": self._malformed_call_note(
+                            malformed_calls, response, truncated=truncated_reply
+                        ),
+                    })
+
                 if (
                     self.work_board is not None
                     and self.work_board.revision != work_revision
@@ -1161,6 +1245,10 @@ class Agent:
                 mutated = False
                 for call, execution in zip(response.tool_calls, executions, strict=False):
                     if execution is None:
+                        continue
+                    if getattr(call, "arguments_error", None):
+                        # Malformed calls are transient parse failures, not
+                        # evidence that this signature is a dead end.
                         continue
                     tool = self.registry.get(call.name)
                     signature = self._signature(call)
@@ -1193,13 +1281,28 @@ class Agent:
 
                 # A long read-only streak usually means analysis without a
                 # decision.  One nudge is cheaper than hitting max_rounds.
-                if any(
+                # Stateful controllers such as task_board and ask_user are
+                # progress, not exploration: counting them as "reading" made
+                # the note fire while the model was still planning.
+                mutating = any(
                     (self.registry.get(call.name) is not None)
-                    and self.registry.get(call.name).risk in {"write", "execute", "delegate"}
+                    and self.registry.get(call.name).risk
+                    in {"write", "execute", "delegate"}
                     for call in response.tool_calls
-                ):
+                )
+                exploring = bool(response.tool_calls)
+                for call in response.tool_calls:
+                    tool = self.registry.get(call.name)
+                    if (
+                        tool is None
+                        or tool.risk != "read"
+                        or not getattr(tool, "cacheable", True)
+                    ):
+                        exploring = False
+                        break
+                if mutating:
                     read_only_rounds = 0
-                else:
+                elif exploring:
                     read_only_rounds += 1
                 if read_only_rounds == 6 and not nudged:
                     nudged = True
@@ -1215,7 +1318,8 @@ class Agent:
 
                 if self.auto_verify:
                     mutated_tools = any(
-                        call.name in ("write_file", "edit_file", "multi_edit")
+                        call.name
+                        in ("write_file", "append_file", "edit_file", "multi_edit")
                         for call in response.tool_calls
                     )
                     if mutated_tools:
@@ -1417,6 +1521,45 @@ class Agent:
             "calibration": round(self.context.calibration, 3),
             "compactions": self.context.compactions,
         }))
+
+    def _reply_was_truncated(self, response) -> bool:
+        """Detect an output-limit cut even when ``finish_reason`` is missing.
+
+        Some OpenAI-compatible gateways report ``tool_calls`` instead of
+        ``length`` when a stream is cut mid-call, but the completion token
+        count still lands exactly on the configured cap.  Treat that as
+        truncation so the retry budget and split-write guidance still apply.
+        """
+
+        if (getattr(response, "finish_reason", "") or "") == "length":
+            return True
+        try:
+            limit = int(getattr(self.llm, "max_output_tokens", 0) or 0)
+            used = int(getattr(response, "completion_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            return False
+        return limit > 0 and used >= limit
+
+    @staticmethod
+    def _malformed_call_note(calls, response, *, truncated: bool) -> str:
+        """Explain a truncated tool call and give a concrete recovery path."""
+
+        names = ", ".join(sorted({call.name for call in calls}))
+        if truncated:
+            return (
+                f"[harness note] Your last tool call ({names}) was cut off by the "
+                f"output-token limit ({response.completion_tokens} completion "
+                "tokens), so its JSON arguments were incomplete and nothing was "
+                "written. Do not resend the same payload. For a large file, call "
+                "write_file with the first 100-200 lines, then append_file for "
+                "each remaining chunk."
+            )
+        return (
+            f"[harness note] The arguments for {names} were not valid JSON. "
+            "Reissue the call with a smaller, complete argument object; for a "
+            "large file use write_file for the first chunk and append_file for "
+            "the rest."
+        )
 
     def _larger_output_budget(self) -> int | None:
         """Return a doubled output-token cap after a truncated empty reply.

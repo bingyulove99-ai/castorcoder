@@ -11,9 +11,9 @@ def test_version_and_public_api():
     assert __version__ in ("1.1.0", "1.2.0", "1.3.0", "1.4.0")
     assert Agent and LLM and Config and Workspace
     assert len(ALL_TOOLS) == 7  # compatibility surface
-    # production surface: core tools, multi_edit, tasks, skills, sub-agent,
-    # web search/fetch and ask_user
-    assert len(create_tools()) == 13
+    # production surface: core tools, append_file, multi_edit, tasks, skills,
+    # sub-agent, web search/fetch and ask_user
+    assert len(create_tools()) == 14
 
     from castorcoder import CodeIndex, MCPClient, MemoryStore
 

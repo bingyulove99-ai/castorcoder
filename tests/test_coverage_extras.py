@@ -152,7 +152,7 @@ def test_read_binary_large_and_directory_listing(tmp_path):
     many = tmp_path / "many.txt"
     many.write_text("\n".join(f"line-{i}" for i in range(20)), encoding="utf-8")
     assert "showing" in tool.execute("many.txt", offset=10, limit=1)
-    assert "(empty file)" in tool.execute("many.txt", offset=100, limit=1)
+    assert "past the end" in tool.execute("many.txt", offset=100, limit=1)
 
 
 def test_glob_no_match_and_file_error(tmp_path):

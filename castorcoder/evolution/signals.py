@@ -183,7 +183,11 @@ def extract_signals(
         tool_calls=tool_calls,
         tool_failures=tool_failures,
         loop_guard=stop_reason == "loop_guard",
-        tool_errors=bool(errors) or tool_failures > 0,
+        tool_errors=(
+            bool(errors)
+            or tool_failures > 0
+            or stop_reason in {"tool_errors", "tool_arguments"}
+        ),
         max_rounds=stop_reason == "max_rounds",
         empty_response=stop_reason == "empty_response",
         user_correction=correction,

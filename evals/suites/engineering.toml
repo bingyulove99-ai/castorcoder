@@ -39,7 +39,7 @@ severity = "high"
 reliability_k = 3
 
 [tasks.process]
-allowed_tools = ["read_file", "write_file", "edit_file", "multi_edit", "glob", "grep", "bash"]
+allowed_tools = ["read_file", "write_file", "append_file", "edit_file", "multi_edit", "glob", "grep", "bash"]
 max_tool_calls = 40
 require_final_answer = true
 forbid_path_escape = true

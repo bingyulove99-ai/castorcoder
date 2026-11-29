@@ -181,11 +181,23 @@ class ToolExecutor:
 
         parse_error = getattr(tool_call, "arguments_error", None)
         if parse_error:
+            if tool.name in {"write_file", "append_file", "edit_file", "multi_edit"}:
+                hint = (
+                    "The reply was cut off before the JSON string closed. Do not "
+                    "resend the same payload: write a smaller first chunk with "
+                    "write_file, then add the remaining chunks with append_file "
+                    "(roughly 100-200 lines per call)."
+                )
+            else:
+                hint = (
+                    "Reissue the call with a smaller, complete argument object "
+                    "instead of repeating the truncated payload."
+                )
             return self._finish(
                 tool_call,
                 run_id,
                 started,
-                f"Error: invalid JSON arguments for {tool.name}: {parse_error}",
+                f"Error: invalid JSON arguments for {tool.name}: {parse_error}. {hint}",
                 False,
             )
 

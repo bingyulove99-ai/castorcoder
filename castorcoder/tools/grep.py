@@ -16,6 +16,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from ._globs import glob_match
 from .base import WorkspaceTool
 
 _SKIP_DIRS = {
@@ -106,7 +107,7 @@ class GrepTool(WorkspaceTool):
                 continue
             text = raw.decode("utf-8", "replace")
             lines = text.splitlines()
-            rel = self.workspace.relative(file_path)
+            rel = self.workspace.relative(file_path).replace("\\", "/")
             for lineno, line in enumerate(lines, 1):
                 if not regex.search(line):
                     continue
@@ -123,7 +124,13 @@ class GrepTool(WorkspaceTool):
                     matches.append(f"... ({limit} match limit reached)")
                     return "\n".join(matches)
 
-        return "\n".join(matches) if matches else "No matches found."
+        if matches:
+            return "\n".join(matches)
+        return (
+            "No matches found. "
+            "Credential files (.env, *.pem, ...) and dependency/build folders "
+            "are excluded; pass an explicit path to search one of them."
+        )
 
     def _ripgrep(
         self,
@@ -192,10 +199,6 @@ class GrepTool(WorkspaceTool):
                     continue
                 if include:
                     relative = full.relative_to(root).as_posix()
-                    if not (
-                        fnmatch.fnmatch(name, include)
-                        or fnmatch.fnmatch(relative, include)
-                        or fnmatch.fnmatch(relative, f"**/{include}")
-                    ):
+                    if not glob_match(relative, name, include):
                         continue
                 yield full
