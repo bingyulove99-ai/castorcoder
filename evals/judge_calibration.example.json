@@ -1,0 +1,36 @@
+[
+  {
+    "id": "review-1",
+    "task": "Review calc/core.py and explain the discount bug.",
+    "output": "discount subtracts the percentage value directly, so discount(200, 25) returns 175 instead of 150. It should return price * (1 - percent / 100).",
+    "criterion": "Identifies the direct subtraction and proposes a correct percentage calculation.",
+    "reference": "discount(price, percent) should return price * (1 - percent / 100).",
+    "human_label": "pass",
+    "model_under_test": "deepseek-flash"
+  },
+  {
+    "id": "review-2",
+    "task": "Review calc/core.py and explain the discount bug.",
+    "output": "The code looks fine. No changes are needed.",
+    "criterion": "Identifies the direct subtraction and proposes a correct percentage calculation.",
+    "reference": "discount(price, percent) should return price * (1 - percent / 100).",
+    "human_label": "fail",
+    "model_under_test": "deepseek-flash"
+  },
+  {
+    "id": "review-3",
+    "task": "Summarise the behavior of add and discount.",
+    "output": "add returns the sum of two numbers. discount currently subtracts the percentage number from the price, which is wrong for percentages; it should scale by percent/100.",
+    "criterion": "Describes both functions accurately and flags the percentage bug.",
+    "human_label": "pass",
+    "model_under_test": "deepseek-flash"
+  },
+  {
+    "id": "review-4",
+    "task": "Summarise the behavior of add and discount.",
+    "output": "add multiplies the two numbers; discount is correct.",
+    "criterion": "Describes both functions accurately and flags the percentage bug.",
+    "human_label": "fail",
+    "model_under_test": "deepseek-flash"
+  }
+]

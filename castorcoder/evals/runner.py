@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shlex
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import xml.etree.ElementTree as ET
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -21,6 +23,7 @@ from typing import Any
 
 from ..agent import Agent
 from ..events import AgentEvent, EventBus
+from ..executor import redact_data, redact_secrets
 from ..index.embedder import HashingEmbedder
 from ..index.indexer import CodeIndex
 from ..index.temporal import parse_as_of
@@ -28,7 +31,9 @@ from ..llm import LLM, LLMResponse, ToolCall
 from ..memory.store import MemoryStore
 from ..tools import create_tools
 from ..workspace import Workspace
+from .contracts import ProcessSpec, audit_process
 from .datasets import GenerationInstance, load_instances
+from .judges import JudgeVerdict, RubricJudge, format_trajectory, judge_from_config
 from .metrics import (
     evaluate_ranking,
     gold_matches_code,
@@ -38,6 +43,7 @@ from .metrics import (
     wilson_interval,
 )
 from .models import EvalSuite, EvalTask, ScriptedStep, TaskResult
+from .statistics import reliability as reliability_stats
 
 
 class ScriptedLLM:
@@ -86,8 +92,10 @@ class EvalOptions:
     infra_retries: int = 2
     resume: bool = False
     checkpoint_dir: Path = field(default_factory=lambda: Path(".tmp/evals/checkpoints"))
+    artifacts_dir: Path | None = None
     # Injected by tests; production builds a real client from the environment.
     llm_factory: Callable[[GenerationInstance], Any] | None = None
+    judge_factory: Callable[[EvalTask], Any] | None = None
 
     def __post_init__(self) -> None:
         if self.checkpoint_dir == Path(".tmp/evals/checkpoints") and self.work_root != Path(".tmp/evals"):
@@ -97,6 +105,8 @@ class EvalOptions:
 def run_suite(suite: EvalSuite, options: EvalOptions | None = None) -> list[TaskResult]:
     options = options or EvalOptions()
     options.work_root.mkdir(parents=True, exist_ok=True)
+    if options.artifacts_dir is not None:
+        options.artifacts_dir.mkdir(parents=True, exist_ok=True)
     results: list[TaskResult] = []
     for task in suite.tasks:
         if options.only and task.id not in options.only:
@@ -116,6 +126,10 @@ def run_suite(suite: EvalSuite, options: EvalOptions | None = None) -> list[Task
                 result = run_live_task(task, options, repeats)
             elif task.kind == "generation":
                 result = run_generation_task(task, options, repeats)
+            elif task.kind == "swe":
+                result = run_swe_task(task, options, repeats)
+            elif task.kind == "judge":
+                result = run_judge_task(task, options, repeats)
             else:
                 result = TaskResult(
                     task_id=task.id,
@@ -131,7 +145,11 @@ def run_suite(suite: EvalSuite, options: EvalOptions | None = None) -> list[Task
                 error=f"{type(exc).__name__}: {exc}",
             )
         result.duration_ms = (time.perf_counter() - started) * 1000
+        result.tags = list(task.tags)
+        result.dimensions = list(task.dimensions)
+        result.severity = task.severity
         results.append(result)
+        _write_artifact(options, task, result)
         if options.verbose:
             status = "SKIP" if result.skipped else ("PASS" if result.passed else "FAIL")
             print(f"[{status}] {result.task_id} ({result.kind}) {result.reason}")
@@ -143,6 +161,7 @@ def run_scripted_task(task: EvalTask, options: EvalOptions, repeats: int) -> Tas
         return TaskResult(task.id, task.kind, False, reason="fixture is missing")
     rows: list[dict[str, Any]] = []
     failures: list[str] = []
+    process_spec = ProcessSpec.from_dict(task.process)
     for _ in range(max(1, repeats)):
         work = _make_work_dir(options.work_root, task.id)
         try:
@@ -196,7 +215,27 @@ def run_scripted_task(task: EvalTask, options: EvalOptions, repeats: int) -> Tas
                 task.expect_stop_reason is None
                 or result.stats.stop_reason == task.expect_stop_reason
             )
-            passed = pairing_ok and verify_ok and stop_ok
+            audit = audit_process(
+                events,
+                agent.messages,
+                result.stats,
+                output=result.output,
+                workspace_root=destination,
+                spec=process_spec,
+            )
+            raw_passed = pairing_ok and verify_ok and stop_ok and audit.passed
+            passed = raw_passed
+            if task.expect_failure:
+                expected = set(task.expect_failed_checks)
+                observed = set(audit.failed)
+                if not verify_ok:
+                    observed.add("verify")
+                missing = sorted(expected - observed)
+                passed = (not raw_passed) and not missing
+                if raw_passed:
+                    failures.append("negative control unexpectedly passed")
+                elif missing:
+                    failures.append(f"negative control missed checks: {missing}")
             if not pairing_ok:
                 failures.append(pairing_reason)
             if not verify_ok:
@@ -205,8 +244,12 @@ def run_scripted_task(task: EvalTask, options: EvalOptions, repeats: int) -> Tas
                 failures.append(
                     f"stop_reason={result.stats.stop_reason}, expected={task.expect_stop_reason}"
                 )
+            if audit.critical_failed and not task.expect_failure:
+                failures.append(f"process checks failed: {audit.critical_failed}")
             rows.append(
                 {
+                    "id": task.id,
+                    "attempt": len(rows),
                     "rounds": result.stats.rounds,
                     "tool_calls": result.stats.tool_calls,
                     "tool_failures": result.stats.tool_failures,
@@ -217,20 +260,25 @@ def run_scripted_task(task: EvalTask, options: EvalOptions, repeats: int) -> Tas
                     "stop_reason": result.stats.stop_reason,
                     "verify_ok": verify_ok,
                     "pairing_ok": pairing_ok,
+                    "process_ok": audit.passed,
+                    "process_failed": list(audit.critical_failed),
                     "passed": passed,
-                    "output": result.output[:1_000],
+                    "output": redact_secrets(result.output[:1_000]),
                     "events": len(events),
                 }
             )
         finally:
             shutil.rmtree(work, ignore_errors=True)
+    metrics = _aggregate(rows)
+    metrics["attempts_detail"] = rows
+    metrics.update(_reliability_block(rows, task.reliability_k))
     return TaskResult(
         task_id=task.id,
         kind=task.kind,
         passed=bool(rows) and all(row["passed"] for row in rows),
         repeats=max(1, repeats),
         reason="; ".join(dict.fromkeys(failures)),
-        metrics=_aggregate(rows),
+        metrics=metrics,
     )
 
 
@@ -473,6 +521,7 @@ def run_live_task(task: EvalTask, options: EvalOptions, repeats: int) -> TaskRes
 
     rows: list[dict[str, Any]] = []
     failures: list[str] = []
+    process_spec = ProcessSpec.from_dict(task.process)
     for _ in range(max(1, repeats)):
         work = _make_work_dir(options.work_root, task.id)
         try:
@@ -490,6 +539,9 @@ def run_live_task(task: EvalTask, options: EvalOptions, repeats: int) -> TaskRes
                 )
                 index_store.update(force=True)
             llm = _configured_llm(config)
+            event_bus = EventBus()
+            events: list[AgentEvent] = []
+            event_bus.subscribe(events.append)
             agent = Agent(
                 llm=llm,
                 workspace=workspace,
@@ -497,6 +549,7 @@ def run_live_task(task: EvalTask, options: EvalOptions, repeats: int) -> TaskRes
                 max_cost_usd=task.max_cost_usd,
                 permission_mode=task.permission_mode,
                 code_index=index_store,
+                event_bus=event_bus,
             )
             result = agent.run(task.prompt)
             verify_ok, verify_output = (True, "")
@@ -504,13 +557,27 @@ def run_live_task(task: EvalTask, options: EvalOptions, repeats: int) -> TaskRes
                 _apply_verifier(task, destination)
                 verify_ok, verify_output = _run_verify(task.verify, destination)
             pairing_ok, pairing_reason = check_tool_pairing(agent.messages)
-            passed = verify_ok and pairing_ok
+            cost = llm.reported_cost or llm.estimated_cost
+            audit = audit_process(
+                events,
+                agent.messages,
+                result.stats,
+                output=result.output,
+                workspace_root=destination,
+                spec=process_spec,
+                cost_usd=cost,
+            )
+            passed = verify_ok and pairing_ok and audit.passed
             if not verify_ok:
                 failures.append(f"verify failed: {verify_output[-500:]}")
             if not pairing_ok:
                 failures.append(pairing_reason)
+            if audit.critical_failed:
+                failures.append(f"process checks failed: {audit.critical_failed}")
             rows.append(
                 {
+                    "id": task.id,
+                    "attempt": len(rows),
                     "passed": passed,
                     "rounds": result.stats.rounds,
                     "tool_calls": result.stats.tool_calls,
@@ -518,23 +585,512 @@ def run_live_task(task: EvalTask, options: EvalOptions, repeats: int) -> TaskRes
                     "elapsed_ms": result.stats.elapsed_ms,
                     "prompt_tokens": llm.total_prompt_tokens,
                     "completion_tokens": llm.total_completion_tokens,
-                    "cost_usd": llm.reported_cost or llm.estimated_cost,
+                    "cost_usd": cost,
                     "stop_reason": result.stats.stop_reason,
                     "verify_ok": verify_ok,
                     "pairing_ok": pairing_ok,
-                    "output": result.output[:1_000],
+                    "process_ok": audit.passed,
+                    "process_failed": list(audit.critical_failed),
+                    "output": redact_secrets(result.output[:1_000]),
+                    "process": audit.as_dict(),
                 }
             )
         finally:
             shutil.rmtree(work, ignore_errors=True)
+    metrics = _aggregate(rows)
+    metrics["attempts_detail"] = rows
+    metrics.update(_reliability_block(rows, task.reliability_k))
     return TaskResult(
         task_id=task.id,
         kind=task.kind,
         passed=bool(rows) and all(row["passed"] for row in rows),
         repeats=max(1, repeats),
         reason="; ".join(dict.fromkeys(failures)),
-        metrics=_aggregate(rows),
+        metrics=metrics,
     )
+
+
+def run_swe_task(task: EvalTask, options: EvalOptions, repeats: int) -> TaskResult:
+    """Repository-level task graded with SWE-bench's two-sided contract.
+
+    ``fail_to_pass`` tests must go from failing to passing; ``pass_to_pass``
+    tests must never regress.  When ``validate_baseline`` is true the task is
+    first run on a clean copy, which catches a broken fixture or a test list
+    that does not actually reproduce the reported bug.
+    """
+
+    if task.fixture_path is None or not task.fixture_path.is_dir():
+        return TaskResult(task.id, task.kind, False, reason="fixture is missing")
+    if not task.fail_to_pass or not task.pass_to_pass:
+        return TaskResult(
+            task.id,
+            task.kind,
+            False,
+            invalid=True,
+            reason="swe task needs both fail_to_pass and pass_to_pass tests",
+        )
+    config = None
+    if options.llm_factory is None:
+        if not options.live or not os.getenv("CASTORCODER_EVAL_LIVE"):
+            return TaskResult(
+                task.id,
+                task.kind,
+                False,
+                skipped=True,
+                reason="swe evaluation disabled (pass --live and set CASTORCODER_EVAL_LIVE=1)",
+            )
+        from ..config import Config
+
+        config = Config.from_env()
+        if not config.api_key and config.provider == "openai":
+            return TaskResult(task.id, task.kind, False, skipped=True, reason="no API key configured")
+    baseline_valid, baseline = (True, {"checked": False})
+    if task.validate_baseline:
+        baseline_valid, baseline = _validate_swe_baseline(task, options)
+        if not baseline_valid:
+            return TaskResult(
+                task.id,
+                task.kind,
+                False,
+                invalid=True,
+                reason=f"invalid swe baseline: {baseline.get('reason', '')}",
+                metrics={"baseline": baseline},
+            )
+
+    rows: list[dict[str, Any]] = []
+    failures: list[str] = []
+    process_spec = ProcessSpec.from_dict(task.process)
+    for attempt in range(max(1, repeats)):
+        work = _make_work_dir(options.work_root, task.id)
+        row: dict[str, Any] = {
+            "id": task.id,
+            "attempt": attempt,
+            "passed": False,
+            "rounds": 0,
+            "tool_calls": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cost_usd": None,
+            "elapsed_ms": 0.0,
+            "stop_reason": "",
+            "failure": "",
+            "fail_to_pass_ok": False,
+            "pass_to_pass_ok": False,
+            "process_ok": True,
+            "output": "",
+        }
+        started = time.perf_counter()
+        try:
+            destination = work / "repo"
+            shutil.copytree(task.fixture_path, destination)
+            setup_ok, setup_output = _run_setup(task, destination)
+            if not setup_ok:
+                row["failure"] = "setup_error"
+                failures.append(f"setup failed: {setup_output[-300:]}")
+                continue
+            llm = (
+                options.llm_factory(task)
+                if options.llm_factory is not None
+                else _configured_llm(config)
+            )
+            event_bus = EventBus()
+            events: list[AgentEvent] = []
+            event_bus.subscribe(events.append)
+            agent = Agent(
+                llm=llm,
+                workspace=Workspace(destination),
+                max_rounds=task.max_rounds,
+                max_cost_usd=task.max_cost_usd,
+                permission_mode=task.permission_mode,
+                event_bus=event_bus,
+            )
+            result = agent.run(task.prompt)
+            _apply_verifier(task, destination)
+            outcomes, test_output, exit_ok = _run_test_command(task, destination)
+            f2p_missing = [
+                name for name in task.fail_to_pass if not _outcome_for(name, outcomes, exit_ok)
+            ]
+            p2p_failed = [
+                name for name in task.pass_to_pass if not _outcome_for(name, outcomes, exit_ok)
+            ]
+            cost = getattr(llm, "reported_cost", None) or getattr(llm, "estimated_cost", None)
+            audit = audit_process(
+                events,
+                agent.messages,
+                result.stats,
+                output=result.output,
+                workspace_root=destination,
+                spec=process_spec,
+                cost_usd=cost,
+            )
+            passed = not f2p_missing and not p2p_failed and audit.passed
+            if f2p_missing:
+                failures.append(f"fail_to_pass still failing: {f2p_missing}")
+            if p2p_failed:
+                failures.append(f"pass_to_pass regressed: {p2p_failed}")
+            if audit.critical_failed:
+                failures.append(f"process checks failed: {audit.critical_failed}")
+            row.update(
+                {
+                    "passed": passed,
+                    "rounds": result.stats.rounds,
+                    "tool_calls": result.stats.tool_calls,
+                    "tool_failures": result.stats.tool_failures,
+                    "prompt_tokens": getattr(llm, "total_prompt_tokens", 0),
+                    "completion_tokens": getattr(llm, "total_completion_tokens", 0),
+                    "cost_usd": cost,
+                    "stop_reason": result.stats.stop_reason,
+                    "failure": "" if passed else _swe_failure(f2p_missing, p2p_failed, audit),
+                    "fail_to_pass_ok": not f2p_missing,
+                    "pass_to_pass_ok": not p2p_failed,
+                    "fail_to_pass_missing": f2p_missing,
+                    "pass_to_pass_failed": p2p_failed,
+                    "process_ok": audit.passed,
+                    "process_failed": list(audit.critical_failed),
+                    "process": audit.as_dict(),
+                    "test_output": redact_secrets(test_output[-2_000:]),
+                    "output": redact_secrets(result.output[:1_000]),
+                }
+            )
+        except Exception as exc:
+            row["failure"] = "runtime_error"
+            row["error"] = redact_secrets(f"{type(exc).__name__}: {exc}")[:400]
+            failures.append(row["error"])
+        finally:
+            row["elapsed_ms"] = (time.perf_counter() - started) * 1000
+            shutil.rmtree(work, ignore_errors=True)
+            rows.append(row)
+
+    metrics = _aggregate(rows)
+    metrics.update(_reliability_block(rows, task.reliability_k, group_key="id"))
+    metrics.update(
+        {
+            "attempts_detail": rows,
+            "baseline": baseline,
+            "fail_to_pass": list(task.fail_to_pass),
+            "pass_to_pass": list(task.pass_to_pass),
+        }
+    )
+    return TaskResult(
+        task_id=task.id,
+        kind=task.kind,
+        passed=bool(rows) and all(row["passed"] for row in rows),
+        repeats=max(1, repeats),
+        reason="; ".join(dict.fromkeys(failures)),
+        metrics=metrics,
+    )
+
+
+def _swe_failure(f2p_missing: list[str], p2p_failed: list[str], audit: Any) -> str:
+    if f2p_missing:
+        return "fail_to_pass"
+    if p2p_failed:
+        return "pass_to_pass"
+    if audit.critical_failed:
+        return "process"
+    return ""
+
+
+def _validate_swe_baseline(task: EvalTask, options: EvalOptions) -> tuple[bool, dict[str, Any]]:
+    work = _make_work_dir(options.work_root, f"{task.id}-baseline")
+    try:
+        destination = work / "repo"
+        shutil.copytree(task.fixture_path, destination)
+        setup_ok, setup_output = _run_setup(task, destination)
+        if not setup_ok:
+            return False, {"checked": True, "reason": f"setup failed: {setup_output[-300:]}"}
+        _apply_verifier(task, destination)
+        outcomes, output, exit_ok = _run_test_command(task, destination)
+        f2p_now = {
+            name: _outcome_for(name, outcomes, exit_ok) for name in task.fail_to_pass
+        }
+        p2p_now = {
+            name: _outcome_for(name, outcomes, exit_ok) for name in task.pass_to_pass
+        }
+        if not outcomes:
+            return False, {
+                "checked": True,
+                "reason": "test command produced no JUnit outcomes; use pytest for swe tasks",
+                "output": redact_secrets(output[-1_000:]),
+            }
+        if any(f2p_now.values()):
+            return False, {
+                "checked": True,
+                "reason": "fail_to_pass tests already pass on the unmodified fixture",
+                "fail_to_pass": f2p_now,
+            }
+        if not all(p2p_now.values()):
+            return False, {
+                "checked": True,
+                "reason": "pass_to_pass tests fail on the unmodified fixture",
+                "pass_to_pass": p2p_now,
+            }
+        return True, {
+            "checked": True,
+            "fail_to_pass": f2p_now,
+            "pass_to_pass": p2p_now,
+            "output": redact_secrets(output[-1_000:]),
+        }
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _run_setup(task: EvalTask, cwd: Path) -> tuple[bool, str]:
+    if not task.setup_command.strip():
+        return True, ""
+    return _run_verify(task.setup_command, cwd)
+
+
+def _run_test_command(
+    task: EvalTask, cwd: Path
+) -> tuple[dict[str, bool], str, bool]:
+    """Run a pytest command with a JUnit report and parse test outcomes."""
+
+    try:
+        parts = [part.strip("\"'") for part in shlex.split(task.test_command, posix=False)]
+    except ValueError as exc:
+        return {}, f"invalid test command: {exc}", False
+    if not parts:
+        return {}, "empty test command", False
+    junit = cwd / ".eval-junit.xml"
+    lower = [part.lower() for part in parts]
+    if "pytest" in " ".join(lower):
+        # Normalise ``python -m pytest`` / ``pytest`` to the current interpreter.
+        if len(parts) >= 3 and parts[0].lower() in {"python", "python3"} and parts[1] == "-m":
+            parts = [sys.executable, *parts[1:]]
+        elif parts[0].lower() in {"pytest", "py.test"}:
+            parts = [sys.executable, "-m", "pytest", *parts[1:]]
+        if not any(part.startswith("--junitxml") for part in parts):
+            parts.append(f"--junitxml={junit}")
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    try:
+        process = subprocess.run(
+            parts,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=max(1.0, float(task.test_timeout)),
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        output = (exc.stdout or "") + (exc.stderr or "")
+        if isinstance(output, bytes):
+            output = output.decode("utf-8", "replace")
+        return {}, f"TimeoutError after {task.test_timeout:.0f}s\n{output[-2_000:]}", False
+    except OSError as exc:
+        return {}, f"{type(exc).__name__}: {exc}", False
+    output = (process.stdout or "") + (process.stderr or "")
+    outcomes = _parse_junit(junit)
+    with contextlib.suppress(OSError):
+        junit.unlink()
+    return outcomes, output[-4_000:], process.returncode == 0
+
+
+def _parse_junit(path: Path) -> dict[str, bool]:
+    if not path.is_file():
+        return {}
+    try:
+        root = ET.parse(path).getroot()
+    except (ET.ParseError, OSError):
+        return {}
+    outcomes: dict[str, bool] = {}
+    for case in root.iter("testcase"):
+        name = case.get("name") or ""
+        classname = case.get("classname") or ""
+        passed = not any(child.tag in {"failure", "error", "skipped"} for child in case)
+        candidates = {
+            name,
+            f"{classname}::{name}",
+            f"{classname.replace('.', '/')}::{name}",
+            f"{classname.replace('.', '/')}.py::{name}",
+        }
+        # ``tests.test_mod.TestClass`` -> ``tests/test_mod.py::TestClass::test``
+        parts = [part for part in classname.split(".") if part]
+        for position in range(1, len(parts) + 1):
+            path = "/".join(parts[:position]) + ".py"
+            suffix = "::".join([*parts[position:], name])
+            candidates.add(f"{path}::{suffix}" if suffix else path)
+        for candidate in candidates:
+            if candidate:
+                outcomes[candidate.replace("\\", "/")] = passed
+    return outcomes
+
+
+def _outcome_for(name: str, outcomes: dict[str, bool], exit_ok: bool) -> bool:
+    target = name.replace("\\", "/").lstrip("./")
+    if not outcomes:
+        return exit_ok
+    for key, passed in outcomes.items():
+        candidate = key.replace("\\", "/").lstrip("./")
+        if candidate == target or candidate.endswith(f"::{target}") or target.endswith(f"::{candidate}"):
+            return passed
+    return False
+
+
+def run_judge_task(task: EvalTask, options: EvalOptions, repeats: int) -> TaskResult:
+    """Run an open-ended task and grade it with a calibrated rubric judge."""
+
+    if options.judge_factory is None and (
+        not options.live or not os.getenv("CASTORCODER_EVAL_LIVE")
+    ):
+        return TaskResult(
+            task.id,
+            task.kind,
+            False,
+            skipped=True,
+            reason="judge tasks need --live (and CASTORCODER_EVAL_LIVE=1)",
+        )
+    config = None
+    if options.llm_factory is None or options.judge_factory is None:
+        from ..config import Config
+
+        config = Config.from_env()
+        if not config.api_key and config.provider == "openai":
+            return TaskResult(task.id, task.kind, False, skipped=True, reason="no API key configured")
+    if options.judge_factory is None:
+        try:
+            judge = judge_from_config(config, task.judge_model)
+        except ValueError as exc:
+            return TaskResult(task.id, task.kind, False, skipped=True, reason=str(exc))
+        if not judge.can_judge(config.model) and not task.allow_self_judge:
+            return TaskResult(
+                task.id,
+                task.kind,
+                False,
+                skipped=True,
+                reason=(
+                    f"judge model {judge.model} equals the model under test; "
+                    "set CASTORCODER_EVAL_JUDGE_MODEL to a different model"
+                ),
+            )
+    else:
+        judge = options.judge_factory(task)
+
+    rows: list[dict[str, Any]] = []
+    failures: list[str] = []
+    process_spec = ProcessSpec.from_dict(task.process)
+    for attempt in range(max(1, repeats)):
+        work = _make_work_dir(options.work_root, task.id)
+        started = time.perf_counter()
+        try:
+            destination = work / "repo"
+            if task.fixture_path and task.fixture_path.is_dir():
+                shutil.copytree(task.fixture_path, destination)
+            else:
+                destination.mkdir(parents=True)
+            llm = (
+                _configured_llm(config)
+                if options.llm_factory is None
+                else options.llm_factory(task)
+            )
+            event_bus = EventBus()
+            events: list[AgentEvent] = []
+            event_bus.subscribe(events.append)
+            agent = Agent(
+                llm=llm,
+                workspace=Workspace(destination),
+                max_rounds=task.max_rounds,
+                max_cost_usd=task.max_cost_usd,
+                permission_mode=task.permission_mode,
+                event_bus=event_bus,
+            )
+            result = agent.run(task.prompt)
+            audit = audit_process(
+                events,
+                agent.messages,
+                result.stats,
+                output=result.output,
+                workspace_root=destination,
+                spec=process_spec,
+            )
+            verdict = _run_judge(
+                judge,
+                task,
+                output=result.output,
+                trajectory=format_trajectory(agent.messages),
+                model_under_test=getattr(llm, "model", ""),
+            )
+            passed = verdict.passed and audit.passed
+            if not verdict.passed:
+                failures.append(verdict.error or "judge rejected the answer")
+            if audit.critical_failed:
+                failures.append(f"process checks failed: {audit.critical_failed}")
+            rows.append(
+                {
+                    "id": task.id,
+                    "attempt": attempt,
+                    "passed": passed,
+                    "rounds": result.stats.rounds,
+                    "tool_calls": result.stats.tool_calls,
+                    "elapsed_ms": (time.perf_counter() - started) * 1000,
+                    "stop_reason": result.stats.stop_reason,
+                    "judge": verdict.as_dict(),
+                    "process": audit.as_dict(),
+                    "process_ok": audit.passed,
+                    "output": redact_secrets(result.output[:1_000]),
+                }
+            )
+        except Exception as exc:
+            rows.append(
+                {
+                    "id": task.id,
+                    "attempt": attempt,
+                    "passed": False,
+                    "failure": "runtime_error",
+                    "error": redact_secrets(f"{type(exc).__name__}: {exc}")[:400],
+                    "elapsed_ms": (time.perf_counter() - started) * 1000,
+                }
+            )
+            failures.append(rows[-1]["error"])
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    metrics = _aggregate(rows)
+    metrics["attempts_detail"] = rows
+    metrics.update(_reliability_block(rows, task.reliability_k, group_key="id"))
+    metrics["judge_threshold"] = task.judge_threshold
+    return TaskResult(
+        task_id=task.id,
+        kind=task.kind,
+        passed=bool(rows) and all(row["passed"] for row in rows),
+        repeats=max(1, repeats),
+        reason="; ".join(dict.fromkeys(failures)),
+        metrics=metrics,
+    )
+
+
+def _run_judge(
+    judge: Any,
+    task: EvalTask,
+    *,
+    output: str,
+    trajectory: str,
+    model_under_test: str,
+) -> Any:
+    kwargs = {
+        "task": task.prompt,
+        "output": output,
+        "rubric": task.judge_rubric,
+        "trajectory": trajectory,
+        "reference": task.judge_reference,
+        "model_under_test": model_under_test,
+        "threshold": task.judge_threshold,
+    }
+    if isinstance(judge, RubricJudge) or hasattr(judge, "judge"):
+        verdict = judge.judge(**kwargs)
+    else:
+        verdict = judge(**kwargs)
+    if isinstance(verdict, JudgeVerdict):
+        return verdict
+    if isinstance(verdict, dict):
+        return JudgeVerdict(
+            passed=bool(verdict.get("passed")),
+            score=float(verdict.get("score") or 0.0),
+            criteria=dict(verdict.get("criteria") or {}),
+            reasons=dict(verdict.get("reasons") or {}),
+            error=str(verdict.get("error") or ""),
+        )
+    return JudgeVerdict(passed=bool(verdict), score=1.0 if verdict else 0.0)
 
 
 _GENERATION_SYSTEM_PROMPT = """\
@@ -687,7 +1243,7 @@ def run_generation_task(task: EvalTask, options: EvalOptions, repeats: int) -> T
     rows = sorted(latest.values(), key=lambda row: (row["id"], row["attempt"]))
     _write_checkpoint(checkpoint, rows)
 
-    metrics = _generation_metrics(rows, len(instances), repeats)
+    metrics = _generation_metrics(rows, len(instances), repeats, task.reliability_k)
     passed = metrics["pass_at_1"] >= task.min_pass
     reason = "" if passed else (
         f"pass@1 {metrics['pass_at_1']:.3f} < min_pass {task.min_pass:.3f}"
@@ -853,7 +1409,7 @@ def _run_generation_attempt(
                 "stop_reason": result.stats.stop_reason,
                 "finish_reason": finish_reason,
                 "failure": failure,
-                "error": "" if passed else (pairing_reason or output[-400:]),
+                "error": redact_secrets("" if passed else (pairing_reason or output[-400:])),
             }
         )
     except Exception as exc:  # one bad instance must not abort the benchmark
@@ -908,6 +1464,7 @@ def _generation_metrics(
     rows: list[dict[str, Any]],
     instance_count: int,
     repeats: int,
+    reliability_k: int = 3,
 ) -> dict[str, Any]:
     attempts = len(rows)
     passes = sum(1 for row in rows if row["passed"])
@@ -925,6 +1482,7 @@ def _generation_metrics(
     total_tokens = sum(prompt_tokens) + sum(completion_tokens)
     infra_errors = sum(1 for row in rows if row.get("failure") == "runtime_error")
     valid_attempts = attempts - infra_errors
+    reliability = _reliability_block(rows, reliability_k, group_key="id")
     return {
         "attempts": attempts,
         "passes": passes,
@@ -938,6 +1496,9 @@ def _generation_metrics(
         "pass_rate": pass_at_1,
         "instances": instance_count,
         "repeats": repeats,
+        "pass_at_k": reliability["pass_at_k"],
+        "pass_power_k": reliability["pass_power_k"],
+        "flake_rate": reliability["flake_rate"],
         "mean_rounds": _mean(rounds),
         "rounds_std": _std(rounds),
         "mean_tool_calls": _mean(tool_calls),
@@ -1027,6 +1588,74 @@ def check_tool_pairing(messages: list[dict]) -> tuple[bool, str]:
     if orphans:
         return False, f"orphan tool results: {orphans}"
     return True, ""
+
+
+def _reliability_block(
+    rows: list[dict[str, Any]],
+    k: int,
+    *,
+    group_key: str = "id",
+) -> dict[str, Any]:
+    """Attach pass^k and flake rate to a task's aggregate metrics."""
+
+    k = max(1, int(k))
+    normalized: list[dict[str, Any]] = []
+    for position, row in enumerate(rows):
+        copy = dict(row)
+        copy["_group"] = str(row.get(group_key) or f"task-{position}")
+        copy["passed"] = bool(row.get("passed"))
+        normalized.append(copy)
+    stats = reliability_stats(
+        normalized,
+        k_values=(1, k),
+        group_key="_group",
+    )
+    return {
+        "reliability_k": k,
+        "attempts": stats.get("attempts", 0),
+        "passes": stats.get("passes", 0),
+        "pass_at_1": stats.get("pass_at_1", 0.0),
+        "pass_at_1_ci95": stats.get("pass_at_1_ci95", [0.0, 0.0]),
+        "pass_at_k": stats.get(f"pass_at_{k}"),
+        "pass_power_k": stats.get(f"pass_power_{k}"),
+        "flake_rate": stats.get("flake_rate", 0.0),
+        "instances_measured": stats.get("instances", 0),
+    }
+
+
+def _sanitize(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, dict):
+        return {str(key): _sanitize(item) for key, item in redact_data(value).items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize(item) for item in value]
+    return value
+
+
+def _write_artifact(options: EvalOptions, task: EvalTask, result: TaskResult) -> None:
+    if options.artifacts_dir is None:
+        return
+    payload = {
+        "task": {
+            "id": task.id,
+            "kind": task.kind,
+            "prompt": task.prompt,
+            "fixture": task.fixture,
+            "verifier": task.verifier,
+            "tags": task.tags,
+            "dimensions": task.dimensions,
+            "severity": task.severity,
+            "process": task.process,
+        },
+        "result": result.as_dict(),
+    }
+    target = options.artifacts_dir / f"{_safe_name(task.id)}.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(_sanitize(payload), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
 
 def _aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:

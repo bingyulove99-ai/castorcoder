@@ -213,6 +213,105 @@ def test_dashboard_trace_and_usage_summaries(tmp_path: Path, monkeypatch):
     assert status["model"] == "test-model"
 
 
+def test_dashboard_shows_tokens_without_a_usage_ledger(tmp_path: Path, monkeypatch):
+    from castorcoder import session as session_module
+
+    monkeypatch.setattr(session_module, "SESSIONS_DIR", tmp_path / "sessions")
+    monkeypatch.setenv("CASTORCODER_USAGE_LOG", str(tmp_path / "missing.jsonl"))
+
+    traces_dir = tmp_path / ".castorcoder" / "traces"
+    traces_dir.mkdir(parents=True)
+    events = [
+        {"type": "run.started", "run_id": "run", "timestamp": 1_700_000_000.0,
+         "data": {"model": "trace-model"}},
+        {"type": "llm.completed", "run_id": "run", "timestamp": 1_700_000_001.0,
+         "data": {"prompt_tokens": 640, "completion_tokens": 128, "round": 1}},
+        {"type": "run.completed", "run_id": "run", "timestamp": 1_700_000_002.0,
+         "data": {"stop_reason": "completed", "stats": {"rounds": 1}}},
+    ]
+    (traces_dir / "trace_run.jsonl").write_text(
+        "\n".join(json.dumps(event) for event in events) + "\n", encoding="utf-8"
+    )
+    session_module.save_session(
+        [{"role": "user", "content": "show tokens"}],
+        "trace-model",
+        "token-session",
+        metadata={
+            "workspace": str(tmp_path.resolve()),
+            "receipt": {"prompt_tokens": 640, "completion_tokens": 128},
+        },
+    )
+
+    class TestHandler(DashboardHandler):
+        server_root = tmp_path
+        workspace_root = tmp_path
+        memory_db = None
+
+    code, _, body = simulate_get(TestHandler, "/api/usage")
+    usage = json.loads(body.decode("utf-8"))
+    assert code == 200
+    assert usage["source"] == "traces"
+    assert usage["prompt_tokens"] == 640
+    assert usage["completion_tokens"] == 128
+    assert usage["recent"][0]["prompt_tokens"] == 640
+
+    code, _, body = simulate_get(TestHandler, "/api/status")
+    status = json.loads(body.decode("utf-8"))
+    assert status["prompt_tokens"] == 640
+    assert status["completion_tokens"] == 128
+    assert status["total_tokens"] == 768
+    assert status["token_source"] == "traces"
+
+    code, _, body = simulate_get(TestHandler, "/api/sessions")
+    sessions = json.loads(body.decode("utf-8"))
+    assert code == 200
+    assert sessions[0]["prompt_tokens"] == 640
+    assert sessions[0]["completion_tokens"] == 128
+    assert sessions[0]["interrupted"] is False
+
+
+def test_usage_from_traces_handles_missing_and_receipt_only_traces(tmp_path: Path):
+    from castorcoder.dashboard.server import _usage_from_traces
+
+    empty, rows = _usage_from_traces(tmp_path / "missing")
+    assert empty["runs"] == 0 and rows == []
+
+    traces_dir = tmp_path / "traces"
+    traces_dir.mkdir()
+    (traces_dir / "trace_receipt.jsonl").write_text(
+        json.dumps({
+            "type": "run.completed",
+            "run_id": "run",
+            "timestamp": 1_700_000_000.0,
+            "data": {
+                "stop_reason": "completed",
+                "stats": {"prompt_tokens": 77, "completion_tokens": 11},
+            },
+        }) + "\n",
+        encoding="utf-8",
+    )
+    totals, rows = _usage_from_traces(traces_dir)
+    assert totals["runs"] == 1
+    assert totals["prompt_tokens"] == 77
+    assert totals["completion_tokens"] == 11
+    assert rows[0]["rounds"] == 0
+
+
+def test_start_dashboard_binds_workspace_state(tmp_path: Path):
+    from castorcoder.dashboard.server import start_dashboard
+
+    server = start_dashboard(
+        port=0, host="127.0.0.1", workspace_root=tmp_path, open_browser=False
+    )
+    try:
+        assert server.server_address[1] > 0
+        assert server.RequestHandlerClass.workspace_root == tmp_path.resolve()
+        assert server.RequestHandlerClass.server_root == tmp_path.resolve()
+        assert server.RequestHandlerClass.memory_db is None
+    finally:
+        server.server_close()
+
+
 def test_dashboard_exposes_work_and_jobs(tmp_path: Path):
     from castorcoder.harness.board import WorkBoard
 

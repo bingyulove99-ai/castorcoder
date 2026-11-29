@@ -513,6 +513,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <div class="stat-value" id="stat-sessions">-</div>
             <div class="stat-sub">castorcoder -c 可恢复</div>
           </article>
+          <article class="stat" style="--tint:#38e0c8">
+            <div class="stat-head"><span class="stat-label">输入 / 输出 Token</span>
+              <span class="stat-ico"><svg class="ico"><use href="#i-chart"/></svg></span></div>
+            <div class="stat-value small" id="stat-tokens">-</div>
+            <div class="stat-sub" id="stat-token-sub">账本或运行轨迹合计</div>
+          </article>
           <article class="stat" style="--tint:#0ca30c">
             <div class="stat-head"><span class="stat-label">累计花费</span>
               <span class="stat-ico"><svg class="ico"><use href="#i-coin"/></svg></span></div>
@@ -656,8 +662,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>会话</th><th>模型</th><th class="num">轮次</th><th>保存时间</th><th>摘要</th></tr></thead>
-              <tbody id="sessions-list"><tr><td colspan="5"><div class="empty">正在读取会话…</div></td></tr></tbody>
+              <thead><tr><th>会话</th><th>模型</th><th class="num">轮次</th><th class="num">Token 入 / 出</th><th>状态</th><th>保存时间</th><th>摘要</th></tr></thead>
+              <tbody id="sessions-list"><tr><td colspan="7"><div class="empty">正在读取会话…</div></td></tr></tbody>
             </table>
           </div>
         </div>
@@ -694,8 +700,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         </div>
 
         <div class="card">
-          <div class="card-head"><h3>最近运行</h3></div>
-          <p class="hint">每次完成的运行在 <code>~/.castorcoder/usage.jsonl</code> 追加一行；账本不会被自动清空。</p>
+          <div class="card-head"><h3>最近运行</h3><span class="chip neutral" id="usage-source">账本</span></div>
+          <p class="hint">每次完成的运行在 <code>~/.castorcoder/usage.jsonl</code> 追加一行；账本为空时自动回退到 <code>.castorcoder/traces/</code> 中的 Token 记录。</p>
           <div class="bars-caption">Token 用量（输入 + 输出），从旧到新</div>
           <div class="mini-bars" id="usage-bars"></div>
           <div class="table-wrap">
@@ -860,6 +866,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('stat-traces').textContent = fmtNum(data.trace_count);
       document.getElementById('stat-sessions').textContent = fmtNum(data.session_count);
       document.getElementById('stat-spend').textContent = fmtCost(data.spend_usd);
+      document.getElementById('stat-tokens').textContent =
+        fmtNum(data.prompt_tokens) + ' / ' + fmtNum(data.completion_tokens);
+      document.getElementById('stat-token-sub').textContent = data.token_source === 'traces'
+        ? '来自 .castorcoder/traces/（账本为空）' : '来自全局用量账本';
       document.getElementById('stat-work').textContent = fmtNum((data.work || {}).needs_person);
       document.getElementById('stat-jobs').textContent = fmtNum((data.jobs || {}).running);
       const health = data.health || {};
@@ -1029,7 +1039,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       return bits.join(' · ');
     }
     if (e.type === 'context.trimmed') return '裁剪 ' + fmtNum(d.count) + ' 条旧工具结果';
-    if (e.type === 'context.compressed') return '压缩到约 ' + fmtNum(d.tokens_estimate) + ' tokens';
+    if (e.type === 'context.compressed') {
+      const mode = d.mode ? ' · ' + d.mode : '';
+      const strategy = d.strategy ? ' · ' + d.strategy : '';
+      return '压缩到约 ' + fmtNum(d.tokens_estimate) + ' tokens' + mode + strategy;
+    }
     if (e.type === 'memory.retrieved') return '召回 ' + fmtNum(d.count) + ' 条记忆';
     if (e.type === 'memory.written') return '写入 ' + fmtNum(d.count) + ' 条记忆';
     if (e.type === 'memory.gate') return d.retrieve === false ? '本轮跳过记忆召回' : '本轮允许记忆召回';
@@ -1147,7 +1161,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     try {
       const list = await getJSON('/api/sessions');
       if (!list || !list.length) {
-        tbody.innerHTML = emptyRow(5, '还没有保存的会话。');
+        tbody.innerHTML = emptyRow(7, '还没有保存的会话。');
         return;
       }
       tbody.innerHTML = list.map(s => `
@@ -1155,11 +1169,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <td><code>${esc(s.id)}</code></td>
           <td>${esc(s.model || '—')}</td>
           <td class="num">${fmtNum(s.turns)}</td>
+          <td class="num"><span class="num-inline">${fmtNum(s.prompt_tokens)} / ${fmtNum(s.completion_tokens)}</span></td>
+          <td>${s.interrupted ? '<span class="chip warn">中断可恢复</span>' : '<span class="chip ok">已保存</span>'}</td>
           <td class="muted">${esc(s.saved_at || '—')}</td>
           <td class="muted" title="${esc(s.preview || '')}">${esc((s.preview || '').slice(0, 80))}</td>
         </tr>`).join('');
     } catch (err) {
-      tbody.innerHTML = errorRow(5, err);
+      tbody.innerHTML = errorRow(7, err);
     }
   }
 
@@ -1168,6 +1184,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     const bars = document.getElementById('usage-bars');
     try {
       const u = await getJSON('/api/usage');
+      const source = document.getElementById('usage-source');
+      source.textContent = u.source === 'traces' ? '来源：运行轨迹' : '来源：用量账本';
       document.getElementById('usage-runs').textContent = fmtNum(u.runs);
       document.getElementById('usage-in').textContent = fmtNum(u.prompt_tokens);
       document.getElementById('usage-out').textContent = fmtNum(u.completion_tokens);
@@ -1215,8 +1233,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const passed = gate.passed === true || gate.verdict === 'SHIP';
       const t1 = gate.tier1_unit_tests === true || gate.tier1_unit_tests === 'PASS';
       const t2 = gate.tier2_regression_suite === true || gate.tier2_regression_suite === 'PASS';
+      const t3 = gate.tier3_quality_suite === true || gate.tier3_quality_suite === 'PASS';
+      const t4 = gate.tier4_live_benchmark === true || gate.tier4_live_benchmark === 'PASS';
       const d1 = gate.tier1_details || {};
       const d2 = gate.tier2_details || {};
+      const d3 = gate.tier3_details || {};
+      const d4 = gate.tier4_details || {};
       const detail = d => {
         const bits = [];
         if (d.passed != null) bits.push('通过 ' + fmtNum(d.passed));
@@ -1249,7 +1271,19 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <span class="chip ${t2 ? 'ok' : 'crit'}">${t2 ? '通过' : '失败'}</span></div>
             <p>${esc(detail(d2))}</p>
           </div>
+          <div class="tier">
+            <div class="tier-head"><span class="tier-name">第三层 · 质量与安全</span>
+              <span class="chip ${t3 ? 'ok' : 'crit'}">${t3 ? '通过' : '失败'}</span></div>
+            <p>${esc(detail(d3))}${d3.safety_failures ? ' · 安全失败 ' + fmtNum(d3.safety_failures) : ''}</p>
+          </div>
+          <div class="tier">
+            <div class="tier-head"><span class="tier-name">第四层 · 真实模型基准</span>
+              <span class="chip ${t4 ? 'ok' : 'muted'}">${t4 ? '通过' : (d4.reason ? '未启用' : '失败')}</span></div>
+            <p>${esc(detail(d4))}</p>
+          </div>
         </div>
+        ${(gate.blockers || []).length ? '<p class="hint" style="margin-top:10px;color:#e06c75">阻塞项：' + esc((gate.blockers || []).join('；')) + '</p>' : ''}
+        ${(gate.warnings || []).length ? '<p class="hint" style="margin-top:6px">警告：' + esc((gate.warnings || []).join('；')) + '</p>' : ''}
         <p class="hint" style="margin-top:14px">${esc(reason)}</p>`;
     } catch (err) {
       cont.innerHTML = '<div class="error-text">读取失败：' + esc(err.message || err) + '</div>';

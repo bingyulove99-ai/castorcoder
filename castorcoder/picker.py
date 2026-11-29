@@ -54,6 +54,8 @@ def _heading(session: dict, *, show_workspace: bool = False) -> str:
         f"{session.get('turns', '?')} turns",
         str(session.get("model") or "?"),
     ]
+    if session.get("interrupted"):
+        bits.append("interrupted")
     if show_workspace:
         name = workspace_name(session.get("workspace"))
         if name:

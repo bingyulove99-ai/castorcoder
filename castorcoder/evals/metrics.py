@@ -6,6 +6,9 @@ import math
 from collections.abc import Callable, Sequence
 from typing import TypeVar
 
+from .statistics import percentile as percentile
+from .statistics import wilson_interval as wilson_interval
+
 T = TypeVar("T")
 
 
@@ -73,35 +76,3 @@ def gold_matches_code(gold: str, hit) -> bool:
 
 def gold_matches_memory(gold: str, hit) -> bool:
     return gold.lower() in hit.record.content.lower()
-
-
-def wilson_interval(successes: int, attempts: int, z: float = 1.96) -> tuple[float, float]:
-    """Wilson score interval for a binomial pass@1 estimate."""
-
-    if attempts <= 0:
-        return (0.0, 0.0)
-    successes = max(0, min(successes, attempts))
-    p = successes / attempts
-    denominator = 1.0 + z * z / attempts
-    centre = (p + z * z / (2 * attempts)) / denominator
-    half = (
-        z
-        * math.sqrt(p * (1.0 - p) / attempts + z * z / (4.0 * attempts * attempts))
-        / denominator
-    )
-    return (max(0.0, centre - half), min(1.0, centre + half))
-
-
-def percentile(values: Sequence[float], fraction: float) -> float:
-    """Linear-interpolation percentile (0 <= fraction <= 1)."""
-
-    if not values:
-        return 0.0
-    ordered = sorted(values)
-    if len(ordered) == 1:
-        return float(ordered[0])
-    position = max(0.0, min(1.0, fraction)) * (len(ordered) - 1)
-    lower = int(math.floor(position))
-    upper = min(lower + 1, len(ordered) - 1)
-    weight = position - lower
-    return float(ordered[lower] * (1.0 - weight) + ordered[upper] * weight)

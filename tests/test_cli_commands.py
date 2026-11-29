@@ -73,6 +73,28 @@ def test_cli_operational_commands(tmp_path, capsys):
     capsys.readouterr()
 
 
+def test_compact_mode_command_switches_between_strategies(tmp_path, capsys):
+    agent = _agent(tmp_path)
+    config = Config(workspace=str(tmp_path))
+    assert agent.context.mode == "static"
+
+    assert cli._handle_command("/compact-mode", agent, config, None)
+    output = capsys.readouterr().out
+    assert "static" in output
+
+    assert cli._handle_command("/compaction dynamic", agent, config, None)
+    assert agent.context.mode == "dynamic"
+    assert config.compaction_mode == "dynamic"
+    assert "dynamic" in capsys.readouterr().out
+
+    assert cli._handle_command("/compact-mode static", agent, config, None)
+    assert agent.context.mode == "static"
+
+    assert cli._handle_command("/compact-mode turbo", agent, config, None)
+    assert "Usage" in capsys.readouterr().out
+    assert agent.context.mode == "static"
+
+
 def test_compact_command_acknowledges_and_compresses(tmp_path, capsys):
     from castorcoder.context import estimate_tokens
 
@@ -656,6 +678,66 @@ def test_tree_for_session_uses_the_flat_messages_after_compaction():
     assert restored.messages_for(restored.current) == compacted
     # The earlier turn is still reachable with its original detail.
     assert restored.rewind("t1")[1]["content"] == "first"
+
+
+def test_restore_session_recovers_an_interrupted_journal(tmp_path, monkeypatch, capsys):
+    from castorcoder import session as session_module
+    from castorcoder.session import load_journal, write_journal
+
+    monkeypatch.setattr(session_module, "SESSIONS_DIR", tmp_path / "sessions")
+    write_journal(
+        [
+            {"role": "user", "content": "finish the parser"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "call-1", "function": {"name": "bash"}}],
+            },
+        ],
+        "scripted",
+        "interrupted-run",
+        workspace=tmp_path,
+        status="interrupted",
+    )
+
+    agent = Agent(ScriptedLLM([]), workspace=tmp_path)
+    config = Config(workspace=str(tmp_path))
+    assert cli._restore_session(
+        agent, config, "interrupted-run", recap=False
+    )
+    assert agent.session_id == "interrupted-run"
+    assert agent.messages[0]["content"] == "finish the parser"
+    assert agent.messages[-1]["role"] == "tool"
+    assert "Interrupted" in agent.messages[-1]["content"]
+    assert "interrupted" in agent._recovery_note
+    assert "Recovered an interrupted run" in capsys.readouterr().out
+
+    saved = cli._save_agent_session(agent, config, force=True)
+    assert saved == "interrupted-run"
+    assert load_journal(saved) is None
+
+
+def test_restore_session_reports_a_missing_conversation(tmp_path, capsys):
+    agent = Agent(ScriptedLLM([]), workspace=tmp_path)
+    config = Config(workspace=str(tmp_path))
+    assert cli._restore_session(agent, config, "does-not-exist", recap=False) is False
+    assert "not found" in capsys.readouterr().out
+
+
+def test_banner_points_at_an_interrupted_conversation(
+    tmp_path, monkeypatch, capsys
+):
+    agent = Agent(ScriptedLLM([]), workspace=tmp_path)
+    config = Config(workspace=str(tmp_path))
+    monkeypatch.setattr(
+        cli,
+        "latest_session",
+        lambda workspace=None: {"id": "interrupted", "interrupted": True},
+    )
+    cli._print_banner(agent, config, None)
+    output = capsys.readouterr().out
+    assert "interrupted conversation" in output
+    assert "castorcoder -c" in output
 
 
 def test_split_search_arguments_supports_as_of():

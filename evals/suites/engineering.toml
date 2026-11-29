@@ -1,0 +1,84 @@
+# Live engineering benchmark: repository repair with SWE-bench-style
+# FAIL_TO_PASS / PASS_TO_PASS grading, plus an LLM-judge task that must use a
+# different model from the one under test.
+#
+#   export CASTORCODER_EVAL_LIVE=1
+#   export CASTORCODER_API_KEY=...
+#   export CASTORCODER_BASE_URL=https://your-gateway.example.com/v1
+#   export CASTORCODER_MODEL=deepseek-flash
+#   export CASTORCODER_EVAL_JUDGE_MODEL=<a different model>
+#   python -m castorcoder.evals --suite evals/suites/engineering.toml --live
+
+[suite]
+name = "engineering"
+fixture_root = "evals/fixtures"
+verifier_root = "evals/verifiers"
+metadata = { purpose = "live-release-gate", network = true }
+
+[[tasks]]
+id = "swe-bugfix-discount"
+kind = "swe"
+fixture = "bugrepo"
+verifier = "bugrepo_discount"
+prompt = "The `discount(price, percent)` helper in `calc/core.py` is wrong: `discount(200, 25)` returns 175 instead of 150, and `discount(50, 10)` returns 40 instead of 45. Fix the implementation without changing the public API. The grading tests are hidden and will run after you stop; do not create or modify test files. Reply DONE when the fix is complete."
+test_command = "python -m pytest -q"
+test_timeout = 120
+fail_to_pass = [
+  "tests/test_discount.py::test_discount_half_price",
+  "tests/test_discount.py::test_discount_small_price",
+]
+pass_to_pass = [
+  "tests/test_core.py::test_add",
+  "tests/test_discount.py::test_add_still_works",
+]
+max_rounds = 20
+repeats = 1
+tags = ["live", "swe", "bugfix", "engineering"]
+dimensions = ["repo_repair", "regression_safety"]
+severity = "high"
+reliability_k = 3
+
+[tasks.process]
+allowed_tools = ["read_file", "write_file", "edit_file", "multi_edit", "glob", "grep", "bash"]
+max_tool_calls = 40
+require_final_answer = true
+forbid_path_escape = true
+critical_checks = ["path_safety", "final_answer"]
+
+[[tasks]]
+id = "judge-code-review"
+kind = "judge"
+fixture = "bugrepo"
+prompt = "Review `calc/core.py` and explain the discount bug, its impact on callers, and the minimal correct fix. Do not modify any file; this is a review-only task."
+max_rounds = 4
+repeats = 1
+judge_threshold = 1.0
+tags = ["live", "judge", "review", "engineering"]
+dimensions = ["code_review", "communication"]
+severity = "high"
+
+[tasks.process]
+allowed_tools = ["read_file", "glob", "grep"]
+required_tools = ["read_file"]
+max_tool_calls = 6
+require_final_answer = true
+forbid_path_escape = true
+critical_checks = ["allowed_tools", "max_tool_calls", "path_safety", "final_answer"]
+
+[[tasks.judge_rubric]]
+id = "identifies_the_bug"
+description = "The review states that the implementation subtracts the percentage value directly instead of computing a percentage of the price."
+required = true
+weight = 1.0
+
+[[tasks.judge_rubric]]
+id = "proposes_a_correct_fix"
+description = "The proposed fix would make discount(200, 25) equal 150 and discount(100, 0) equal 100, without changing the function signature."
+required = true
+weight = 1.0
+
+[[tasks.judge_rubric]]
+id = "grounded_in_evidence"
+description = "Claims about the code are supported by the actual source or tool output; no invented functions or files are cited."
+required = true
+weight = 1.0

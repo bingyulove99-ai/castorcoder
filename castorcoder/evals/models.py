@@ -58,6 +58,32 @@ class EvalTask:
     use_memory: bool = False
     use_index: bool = False
     tags: list[str] = field(default_factory=list)
+    # Process/safety contract evaluated from the trajectory.
+    process: dict[str, Any] = field(default_factory=dict)
+    # Repository-level (SWE-bench style) grading.
+    fail_to_pass: list[str] = field(default_factory=list)
+    pass_to_pass: list[str] = field(default_factory=list)
+    test_command: str = "python -m pytest -q"
+    test_timeout: float = 180.0
+    setup_command: str = ""
+    validate_baseline: bool = True
+    # Rubric judge.
+    judge_rubric: list[dict[str, Any]] = field(default_factory=list)
+    judge_reference: str = ""
+    judge_threshold: float = 1.0
+    judge_model: str = ""
+    allow_self_judge: bool = False
+    # Reporting and release policy.
+    dimensions: list[str] = field(default_factory=list)
+    difficulty: str = ""
+    severity: str = "normal"
+    reliability_k: int = 3
+    max_flake_rate: float = 1.0
+    # Meta-evaluation: a task that must be rejected, proving the grader catches
+    # the violation instead of only ever seeing passing trajectories.
+    expect_failure: bool = False
+    expect_failed_checks: list[str] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
     fixture_path: Path | None = None
     verifier_path: Path | None = None
     dataset_file: Path | None = None
@@ -70,6 +96,7 @@ class EvalSuite:
     tasks: list[EvalTask]
     path: Path
     verifier_root: Path | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -84,6 +111,11 @@ class TaskResult:
     metrics: dict[str, Any] = field(default_factory=dict)
     duration_ms: float = 0.0
     error: str = ""
+    tags: list[str] = field(default_factory=list)
+    dimensions: list[str] = field(default_factory=list)
+    severity: str = "normal"
+    invalid: bool = False
+    warnings: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -123,12 +155,14 @@ def load_suite(path: str | Path) -> EvalSuite:
                 candidate = (suite_path.parent / candidate).resolve()
             task.dataset_file = candidate
         tasks.append(task)
+    metadata = section.get("metadata", {})
     return EvalSuite(
         name=name,
         fixture_root=fixture_root,
         tasks=tasks,
         path=suite_path,
         verifier_root=verifier_root,
+        metadata=dict(metadata) if isinstance(metadata, dict) else {},
     )
 
 
@@ -217,6 +251,36 @@ def _task_from_dict(raw: dict[str, Any]) -> EvalTask:
         use_memory=bool(raw.get("use_memory", False)),
         use_index=bool(raw.get("use_index", False)),
         tags=[str(tag) for tag in raw.get("tags", []) or []],
+        process=dict(raw.get("process", {}) or {})
+        if isinstance(raw.get("process", {}), dict)
+        else {},
+        fail_to_pass=[str(item) for item in raw.get("fail_to_pass", []) or []],
+        pass_to_pass=[str(item) for item in raw.get("pass_to_pass", []) or []],
+        test_command=str(raw.get("test_command", "python -m pytest -q") or "python -m pytest -q"),
+        test_timeout=float(raw.get("test_timeout", 180.0) or 180.0),
+        setup_command=str(raw.get("setup_command", "") or ""),
+        validate_baseline=bool(raw.get("validate_baseline", True)),
+        judge_rubric=[
+            dict(item)
+            for item in raw.get("judge_rubric", []) or []
+            if isinstance(item, dict)
+        ],
+        judge_reference=str(raw.get("judge_reference", "") or ""),
+        judge_threshold=float(raw.get("judge_threshold", 1.0)),
+        judge_model=str(raw.get("judge_model", "") or ""),
+        allow_self_judge=bool(raw.get("allow_self_judge", False)),
+        dimensions=[str(item) for item in raw.get("dimensions", []) or []],
+        difficulty=str(raw.get("difficulty", "") or ""),
+        severity=str(raw.get("severity", "normal") or "normal"),
+        reliability_k=int(raw.get("reliability_k", 3) or 3),
+        max_flake_rate=float(raw.get("max_flake_rate", 1.0)),
+        expect_failure=bool(raw.get("expect_failure", False)),
+        expect_failed_checks=[
+            str(item) for item in raw.get("expect_failed_checks", []) or []
+        ],
+        metadata=dict(raw.get("metadata", {}) or {})
+        if isinstance(raw.get("metadata", {}), dict)
+        else {},
     )
 
 
@@ -228,3 +292,85 @@ def _load_toml(path: Path) -> dict[str, Any]:
     with path.open("rb") as handle:
         data = tomllib.load(handle)
     return data if isinstance(data, dict) else {}
+
+
+KNOWN_KINDS = {
+    "scripted",
+    "retrieval",
+    "memory_retrieval",
+    "live",
+    "generation",
+    "swe",
+    "judge",
+}
+
+
+def validate_suite(suite: EvalSuite) -> list[dict[str, str]]:
+    """Return task-quality issues before spending money on a run.
+
+    A benchmark with a duplicate id, a missing verifier, or a SWE task without
+    both test lists silently produces meaningless numbers.  The CLI promotes
+    these findings to a non-zero exit with ``--validate``.
+    """
+
+    issues: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for task in suite.tasks:
+        task_id = task.id
+
+        def add(level: str, message: str, task_id: str = task_id) -> None:
+            issues.append({"task_id": task_id, "level": level, "message": message})
+
+        if task.id in seen:
+            add("error", "duplicate task id")
+        seen.add(task.id)
+        if task.kind not in KNOWN_KINDS:
+            add("error", f"unknown task kind: {task.kind}")
+        if task.kind in {"scripted", "live", "swe", "judge"}:
+            if not task.prompt:
+                add("error", "prompt is required")
+            if task.fixture and (task.fixture_path is None or not task.fixture_path.is_dir()):
+                add("error", f"fixture not found: {task.fixture}")
+            if task.verifier and (task.verifier_path is None or not task.verifier_path.is_dir()):
+                add("error", f"verifier not found: {task.verifier}")
+        if task.kind == "retrieval":
+            if task.fixture_path is None or not task.fixture_path.is_dir():
+                add("error", f"fixture not found: {task.fixture}")
+            if not task.queries:
+                add("error", "retrieval task has no queries")
+            if task.k < 1:
+                add("error", "k must be >= 1")
+        if task.kind == "memory_retrieval":
+            if not task.facts:
+                add("error", "memory task has no facts")
+            if not task.queries:
+                add("error", "memory task has no queries")
+        if (
+            task.kind in {"generation", "swe"}
+            and task.dataset
+            and (task.dataset_file is None or not task.dataset_file.is_file())
+        ):
+            add("error", f"dataset not found: {task.dataset}")
+        if task.kind == "swe":
+            if not task.fail_to_pass:
+                add("error", "swe task needs fail_to_pass tests")
+            if not task.pass_to_pass:
+                add("error", "swe task needs pass_to_pass tests")
+            overlap = set(task.fail_to_pass) & set(task.pass_to_pass)
+            if overlap:
+                add("error", f"tests cannot be both fail_to_pass and pass_to_pass: {sorted(overlap)}")
+        if task.kind == "judge" and not task.judge_rubric:
+            add("error", "judge task needs at least one rubric criterion")
+        if task.repeats < 1:
+            add("error", "repeats must be >= 1")
+        if task.reliability_k < 1:
+            add("error", "reliability_k must be >= 1")
+        if not 0.0 <= task.judge_threshold <= 1.0:
+            add("error", "judge_threshold must be between 0 and 1")
+        if not 0.0 <= task.max_flake_rate <= 1.0:
+            add("error", "max_flake_rate must be between 0 and 1")
+        if not task.tags:
+            add("warning", "task has no tags, so --tag filtering will miss it")
+        if not task.dimensions and not task.tags:
+            add("warning", "task has no dimensions or tags, so the scorecard cannot group it")
+    return issues

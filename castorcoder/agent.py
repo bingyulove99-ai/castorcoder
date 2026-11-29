@@ -27,6 +27,7 @@ from .memory.store import MemoryStore
 from .metrics import TurnReceipt, UsageLedger
 from .planning import TaskBoard, TaskTool
 from .prompt import system_prompt
+from .session import clear_journal, repair_interrupted_messages, write_journal
 from .session_tree import SessionTree
 from .skills import SkillCatalog, SkillTool
 from .tools import create_tools
@@ -125,6 +126,8 @@ class Agent:
         work_board: WorkBoard | None = None,
         job_manager: BackgroundJobManager | None = None,
         evolution_engine=None,
+        compaction_mode: str = "static",
+        journal: bool = False,
     ) -> None:
         self.llm = llm
         if isinstance(workspace, Workspace):
@@ -219,7 +222,11 @@ class Agent:
         self.registry = ToolRegistry(self.tools)
         self.messages: list[dict] = []
         self.session_tree = SessionTree()
-        self.context = ContextManager(max_tokens=max_context_tokens)
+        self.context = ContextManager(
+            max_tokens=max_context_tokens, mode=compaction_mode
+        )
+        self.journal = bool(journal)
+        self._interrupted_turn = False
         self.max_rounds = max(1, max_rounds)
         self.max_cost_usd = max_cost_usd
         self.permission_mode = permission_mode
@@ -287,7 +294,39 @@ class Agent:
         harness = self._harness_section()
         if harness:
             system = f"{system}\n\n{harness}"
+        # A resumed/interrupted conversation gets one recovery notice.  The
+        # super-agent harness carries it as a host notice; a plain session
+        # needs its own section.
+        if self._recovery_note and not self.superagent:
+            system = f"{system}\n\n# Recovery\n{self._recovery_note}"
         return [{"role": "system", "content": system}] + self.messages
+
+    def _checkpoint(self, run_id: str = "", status: str = "running") -> None:
+        """Persist the in-flight message list so a killed process can resume."""
+
+        if not self.journal or not self.session_id:
+            return
+        with contextlib.suppress(Exception):
+            write_journal(
+                self.messages,
+                self.llm.model,
+                self.session_id,
+                workspace=self.workspace.root,
+                run_id=run_id,
+                status=status,
+                metadata={
+                    "session_id": self.session_id,
+                    "permission_mode": self.permission_mode,
+                    "receipt": self.last_receipt.as_dict() if self.last_receipt else None,
+                    "tasks": self.task_board.snapshot(),
+                    "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                },
+            )
+
+    def note_recovery(self, note: str) -> None:
+        """Queue a one-turn recovery note for a resumed or interrupted run."""
+
+        self._recovery_note = note
 
     # ---- super-agent harness ----------------------------------------
     def current_scope(self) -> str | None:
@@ -775,7 +814,16 @@ class Agent:
             "session_id": self.session_id,
             "reasoning_effort": getattr(self.llm, "reasoning_effort", "auto"),
         }))
+        if self._interrupted_turn:
+            # Ctrl+C can leave an assistant tool call without its result.  A
+            # new user turn would make that history invalid, so close the gap
+            # with an explicit "the tool never returned" result first.
+            self.messages[:] = repair_interrupted_messages(self.messages)
+            self._interrupted_turn = False
         self.messages.append({"role": "user", "content": user_input})
+        # Crash-safe checkpoint #1: the prompt itself survives a closed
+        # terminal even if the model call never returns.
+        self._checkpoint(run_id, "running")
         run_start_changes = {
             item["path"]: item["after_sha256"]
             for item in self.change_tracker.snapshot()
@@ -783,6 +831,7 @@ class Agent:
         if self.context.maybe_compress(self.messages, self.llm):
             stats.compressions += 1
             self._emit_context(run_id)
+            self._checkpoint(run_id, "running")
         # Self-evolution must only see this turn.  Compression may rewrite the
         # list, so take the boundary after it; the last message is the prompt.
         run_start_index = max(0, len(self.messages) - 1)
@@ -910,6 +959,11 @@ class Agent:
                 # The model has now received the host notices.  A failed call
                 # above leaves the claim intact for the next turn.
                 self._ack_harness_notices()
+                # Calibrate the dynamic estimate against real provider usage.
+                with contextlib.suppress(Exception):
+                    self.context.observe_usage(
+                        response.prompt_tokens, self._full_messages()
+                    )
                 stats.prompt_tokens += response.prompt_tokens
                 stats.completion_tokens += response.completion_tokens
                 stats.reasoning_chars += len(getattr(response, "reasoning_content", "") or "")
@@ -926,6 +980,7 @@ class Agent:
                     content = response.content or ""
                     if content.strip():
                         self.messages.append(response.message)
+                        self._checkpoint(run_id, "running")
                         output = content
                         break
                     # A reasoning model can spend the whole completion budget
@@ -974,6 +1029,9 @@ class Agent:
                     break
 
                 self.messages.append(response.message)
+                # Checkpoint #2: tool calls are persisted before execution, so
+                # a long or killed tool can be repaired on resume.
+                self._checkpoint(run_id, "running")
                 fingerprint = json.dumps(
                     [(call.name, call.arguments) for call in response.tool_calls],
                     sort_keys=True,
@@ -1076,6 +1134,9 @@ class Agent:
                         "tool_call_id": execution.tool_call_id,
                         "content": execution.output,
                     })
+                # Checkpoint #3: tool results survive a terminal close in the
+                # next model round or a later resume.
+                self._checkpoint(run_id, "running")
 
                 if (
                     self.work_board is not None
@@ -1176,6 +1237,7 @@ class Agent:
                 if self.context.maybe_compress(self.messages, self.llm):
                     stats.compressions += 1
                     self._emit_context(run_id)
+                    self._checkpoint(run_id, "running")
             else:
                 # Waku's second guardrail: after the hard limit, ask once more
                 # with tools disabled instead of discarding everything gathered.
@@ -1188,9 +1250,11 @@ class Agent:
                 self.messages.append({"role": "assistant", "content": output})
         except KeyboardInterrupt:
             stats.stop_reason = "cancelled"
+            self._interrupted_turn = True
             raise
         except Exception:
             stats.stop_reason = "error"
+            self._interrupted_turn = True
             raise
         finally:
             self._release_harness_notices(
@@ -1276,6 +1340,12 @@ class Agent:
             # Bookkeeping must never mask the model's answer or an error.
             with contextlib.suppress(Exception):
                 self._record_session_turn(trigger_source, user_input)
+            # Final checkpoint: "complete" lets the normal save clear it, while
+            # "interrupted" keeps a partially executed turn recoverable.
+            self._checkpoint(
+                run_id,
+                "interrupted" if self._interrupted_turn else "complete",
+            )
             if unsubscribe:
                 unsubscribe()
         return result
@@ -1342,6 +1412,10 @@ class Agent:
         self.event_bus.emit(AgentEvent("context.compressed", run_id, data={
             "messages": len(self.messages),
             "tokens_estimate": estimate_tokens(self.messages),
+            "mode": self.context.mode,
+            "strategy": self.context.last_strategy,
+            "calibration": round(self.context.calibration, 3),
+            "compactions": self.context.compactions,
         }))
 
     def _larger_output_budget(self) -> int | None:
@@ -1427,6 +1501,8 @@ class Agent:
             "messages": len(self.messages),
             "turns": self.session_tree.summary(),
             "context_tokens_estimate": estimate_tokens(self.messages),
+            "compaction": self.context.describe(),
+            "journal": self.journal,
             "tools": len(self.tools),
             "skills": len(self.skill_catalog.list()),
             "tasks": self.task_board.snapshot(),
@@ -1476,6 +1552,7 @@ class Agent:
         if messages is None:
             raise ValueError(f"Unknown conversation turn '{node_id}'")
         self.messages = messages
+        self.context.reset_summary()
         self._activate_work_item(None)
         self.last_result = None
         if self.harness_ledger is not None:
@@ -1491,12 +1568,18 @@ class Agent:
         return list(self.messages)
 
     def reset(self) -> None:
+        if self.journal and self.session_id:
+            with contextlib.suppress(Exception):
+                clear_journal(self.session_id)
         self.messages.clear()
         self.session_tree.clear()
+        self.context.reset_summary()
         self.task_board.clear()
         self.change_tracker.clear()
         self.active_work_id = None
         self.active_scope = None
         self._memory_context = MemoryContext("", (), 0)
         self._playbook_context = PlaybookContext()
+        self._recovery_note = ""
+        self._interrupted_turn = False
         self.last_result = None

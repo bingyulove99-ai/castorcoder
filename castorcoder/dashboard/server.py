@@ -89,6 +89,7 @@ def _summarize_events(events: list[dict[str, Any]]) -> dict[str, Any]:
             summary["duration_ms"] = max(0.0, (float(ended) - float(started)) * 1000)
     except (TypeError, ValueError):
         pass
+    final_tokens: tuple[int, int] | None = None
     for event in events:
         data = event.get("data")
         if not isinstance(data, dict):
@@ -103,11 +104,19 @@ def _summarize_events(events: list[dict[str, Any]]) -> dict[str, Any]:
                 summary["failures"] += 1
         elif kind == "run.started" and not summary["model"]:
             summary["model"] = str(data.get("model") or "")
-        elif kind == "run.completed" and not summary["stop_reason"]:
+        elif kind == "run.completed":
             stats = data.get("stats") if isinstance(data.get("stats"), dict) else {}
-            summary["stop_reason"] = str(
-                data.get("stop_reason") or stats.get("stop_reason") or ""
+            if not summary["stop_reason"]:
+                summary["stop_reason"] = str(
+                    data.get("stop_reason") or stats.get("stop_reason") or ""
+                )
+            # Older traces only carry the final receipt; keep those usable.
+            final_tokens = (
+                _as_int(stats.get("prompt_tokens") or data.get("prompt_tokens")),
+                _as_int(stats.get("completion_tokens") or data.get("completion_tokens")),
             )
+    if not summary["tokens_in"] and not summary["tokens_out"] and final_tokens:
+        summary["tokens_in"], summary["tokens_out"] = final_tokens
     return summary
 
 
@@ -140,6 +149,57 @@ def _recent_usage(path: Path, limit: int = 12) -> list[dict[str, Any]]:
             "stop_reason": row.get("stop_reason") or "",
         })
     return rows
+
+
+def _usage_from_traces(
+    traces_dir: Path, limit: int = 50
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Derive token usage from trace files when the ledger is absent.
+
+    The usage ledger is written to the user's home directory and some runs
+    (older builds, portable installs, a different ``CASTORCODER_HOME``) only
+    leave traces behind.  Tokens are already recorded per ``llm.completed``
+    event, so the dashboard can still show input/output usage.
+    """
+
+    totals = {
+        "runs": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cost_usd": 0.0,
+        "tool_calls": 0,
+        "failures": 0,
+    }
+    rows: list[dict[str, Any]] = []
+    if not traces_dir.is_dir():
+        return totals, rows
+    for path in sorted(traces_dir.glob("*.jsonl"), reverse=True)[: max(1, limit)]:
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        events = _read_trace_events(path)
+        summary = _summarize_events(events)
+        totals["runs"] += 1
+        totals["prompt_tokens"] += summary["tokens_in"]
+        totals["completion_tokens"] += summary["tokens_out"]
+        totals["tool_calls"] += summary["tool_calls"]
+        totals["failures"] += summary["failures"]
+        rows.append({
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(mtime)),
+            "model": summary["model"],
+            "prompt_tokens": summary["tokens_in"],
+            "completion_tokens": summary["tokens_out"],
+            "rounds": sum(
+                1 for event in events if event.get("type") == "llm.completed"
+            ),
+            "tool_calls": summary["tool_calls"],
+            "tool_failures": summary["failures"],
+            "cost_usd": None,
+            "stop_reason": summary["stop_reason"],
+        })
+    totals["cost_usd"] = round(totals["cost_usd"], 6)
+    return totals, rows[:12]
 
 
 def _last_model(path: Path) -> str:
@@ -305,6 +365,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
         sessions = list_sessions(limit=1000, workspace=self.workspace_root)
         ledger = UsageLedger()
         usage = ledger.summary()
+        token_source = "ledger"
+        if not usage["runs"] or not (
+            usage["prompt_tokens"] or usage["completion_tokens"]
+        ):
+            ledger_cost = usage["cost_usd"]
+            usage, _ = _usage_from_traces(traces_dir)
+            usage["cost_usd"] = ledger_cost or usage["cost_usd"]
+            token_source = "traces"
         model = os.getenv("CASTORCODER_MODEL") or _last_model(ledger.path)
         if not model and traces_dir.is_dir():
             for path in sorted(traces_dir.glob("*.jsonl"), reverse=True)[:3]:
@@ -324,6 +392,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             "trace_count": trace_count,
             "session_count": len(sessions),
             "spend_usd": usage["cost_usd"],
+            "prompt_tokens": usage["prompt_tokens"],
+            "completion_tokens": usage["completion_tokens"],
+            "total_tokens": usage["prompt_tokens"] + usage["completion_tokens"],
+            "token_source": token_source,
             "model": model,
             "work": work,
             "jobs": jobs,
@@ -365,7 +437,21 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def _handle_usage(self) -> None:
         ledger = UsageLedger()
         summary = ledger.summary()
-        summary["recent"] = _recent_usage(ledger.path, 12)
+        recent = _recent_usage(ledger.path, 12)
+        source = "ledger"
+        if not summary["runs"] or not (
+            summary["prompt_tokens"] or summary["completion_tokens"]
+        ):
+            # The ledger may live under a different CASTORCODER_HOME; traces
+            # are always written beside the workspace and carry the same token
+            # counts, so surface those instead of an empty usage page.
+            ledger_cost = summary["cost_usd"]
+            traces_dir = self.server_root / ".castorcoder" / "traces"
+            summary, recent = _usage_from_traces(traces_dir)
+            summary["cost_usd"] = ledger_cost or summary["cost_usd"]
+            source = "traces"
+        summary["recent"] = recent
+        summary["source"] = source
         self._send_json(summary)
 
     def _handle_traces_list(self) -> None:

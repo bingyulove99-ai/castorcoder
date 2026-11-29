@@ -11,6 +11,15 @@ max_parallel_tools = 8
 trace = true
 allow_outside_workspace = false
 
+# Context compaction: "static" keeps the fixed 50/70/90% layers; "dynamic"
+# uses a reply-aware budget watermark, real-token calibration and a rolling
+# head+tail summary. Switch at runtime with /compact-mode.
+compaction_mode = "static"
+
+# Write an in-flight checkpoint while a turn runs, so a closed terminal can
+# resume the partial conversation with castorcoder -c.
+session_journal = true
+
 # Set this to false in ~/.castorcoder/config.toml to ignore per-project
 # configs and use one global configuration everywhere.
 use_project_config = true

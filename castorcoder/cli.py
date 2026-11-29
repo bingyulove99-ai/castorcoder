@@ -49,12 +49,16 @@ from .picker import (
 )
 from .reasoning import EFFORT_LEVELS, EFFORT_SUMMARY, canonical_effort
 from .session import (
+    INTERRUPTED_NOTE,
+    clear_journal,
     latest_session,
     list_sessions,
+    load_journal,
     load_session,
     load_session_data,
     mark_last_session,
     new_session_id,
+    repair_interrupted_messages,
     save_session,
 )
 from .session_tree import SessionTree
@@ -169,6 +173,11 @@ def _print_banner(agent: Agent, config: Config, trace_path: Path | None) -> None
         f"[cyan]{config.reasoning_effort}[/cyan] [dim]thinking, /effort to change[/dim]",
     )
     info.add_row("reasoning", f"[cyan]{config.reasoning_mode}[/cyan] [dim]display[/dim]")
+    info.add_row(
+        "compact",
+        f"[cyan]{config.compaction_mode}[/cyan] "
+        "[dim]context mode, /compact-mode to switch[/dim]",
+    )
     info.add_row("rounds", f"[cyan]{config.max_rounds}[/cyan] [dim]per turn[/dim]")
     if agent.work_board is not None:
         summary = agent.work_board.summary()
@@ -221,6 +230,20 @@ def _print_banner(agent: Agent, config: Config, trace_path: Path | None) -> None
         "latest one and [bold]castorcoder -r[/bold] lets you pick. "
         "[bold]/dashboard[/bold] opens the trace cockpit.[/dim]"
     )
+    try:
+        latest = latest_session(agent.workspace.root)
+    except Exception:
+        latest = None
+    if (
+        isinstance(latest, dict)
+        and latest.get("interrupted")
+        and latest.get("id") != agent.session_id
+    ):
+        console.print(
+            f"[yellow]An interrupted conversation is available:[/yellow] "
+            f"[cyan]{latest.get('id')}[/cyan] "
+            "[dim](castorcoder -c, or /resume)[/dim]"
+        )
 
 
 
@@ -352,6 +375,10 @@ def _parse_args(argv: list[str] | None = None):
     gate_p.add_argument("-w", "--workspace", help="Workspace root (default: current directory)")
     gate_p.add_argument("--report", help="Path to write gate_report.json")
     gate_p.add_argument("--skip-tier2", action="store_true", help="Skip offline benchmark tier")
+    gate_p.add_argument("--skip-tier3", action="store_true", help="Skip quality/safety suite")
+    gate_p.add_argument("--live", action="store_true", help="Run the live engineering benchmark tier")
+    gate_p.add_argument("--baseline", help="Previous JSON report for regression comparison")
+    gate_p.add_argument("--tolerance", type=float, default=0.02, help="Pass@1 noise tolerance")
 
     # graph subcommand
     graph_p = subparsers.add_parser("graph", help="Run deterministic wave-based workflow")
@@ -509,6 +536,8 @@ def main(argv: list[str] | None = None):
             extra_tools=extra_tools,
             approval_callback=_make_approval() if args.approve else None,
             session_id=new_session_id(),
+            compaction_mode=config.compaction_mode,
+            journal=config.session_journal,
             trim_tool_outputs=config.trim_tool_outputs,
             trim_long_chars=config.trim_long_chars,
             max_consecutive_failures=config.max_consecutive_failures,
@@ -594,7 +623,16 @@ def _run_gate(args) -> int:
     ws = Path(args.workspace or Path.cwd()).resolve()
     gate = ReleaseGate(repo_root=ws)
     console.print("[bold cyan]Running CastorCoder Production Release Gate...[/bold cyan]")
-    verdict = gate.evaluate(save_report=True, skip_tier2=args.skip_tier2)
+    gate_kwargs = {"save_report": True, "skip_tier2": args.skip_tier2}
+    if getattr(args, "skip_tier3", False):
+        gate_kwargs["skip_tier3"] = True
+    if getattr(args, "live", False):
+        gate_kwargs["live"] = True
+    if getattr(args, "baseline", None):
+        gate_kwargs["baseline"] = args.baseline
+    if getattr(args, "tolerance", 0.02) != 0.02:
+        gate_kwargs["tolerance"] = args.tolerance
+    verdict = gate.evaluate(**gate_kwargs)
     if args.report:
         report_path = Path(args.report)
         report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -855,22 +893,51 @@ def _restore_session(
     """
 
     data = load_session_data(session_id)
-    if not data:
+    journal = load_journal(session_id)
+    saved_messages = list(data.get("messages") or []) if data else []
+    journal_messages = list(journal.get("messages") or []) if journal else []
+    use_journal = bool(journal) and (
+        not data
+        or len(journal_messages) > len(saved_messages)
+        or float(journal.get("saved_at_ts") or 0)
+        > float(data.get("saved_at_ts") or 0)
+    )
+    if not data and not journal:
         console.print(f"[red]Session '{session_id}' not found.[/red]")
         return False
-    loaded = load_session(session_id)
-    agent.messages = list(loaded[0]) if loaded else list(data.get("messages") or [])
-    agent.session_tree = _tree_for_session(data, agent.messages)
-    agent.session_id = str(data.get("id") or session_id)
-    metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+
+    if use_journal:
+        # A killed run left a checkpoint.  Repair any tool call whose result
+        # never arrived before the next model request sees the history.
+        source = journal
+        metadata = journal.get("metadata") if isinstance(journal.get("metadata"), dict) else {}
+        agent.messages = repair_interrupted_messages(journal_messages)
+        tree_data = data.get("tree") if isinstance(data, dict) else None
+        agent.session_tree = _tree_for_session(
+            {"tree": tree_data} if tree_data else {}, agent.messages
+        )
+        recovered_run = str(metadata.get("status") or "interrupted") != "complete"
+    else:
+        source = data
+        metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        loaded = load_session(session_id)
+        agent.messages = list(loaded[0]) if loaded else saved_messages
+        agent.session_tree = _tree_for_session(data, agent.messages)
+        recovered_run = False
+
+    agent.session_id = str(source.get("id") or session_id)
+    agent._interrupted_turn = False
+    agent.context.reset_summary()
     if isinstance(metadata.get("tasks"), list):
         agent.task_board.load(metadata["tasks"])
-    loaded_model = data.get("model")
+    loaded_model = source.get("model")
     if override_model and isinstance(loaded_model, str) and loaded_model:
         agent.llm.model = config.model = loaded_model
     turns = sum(1 for message in agent.messages if message.get("role") == "user")
     origin = metadata.get("workspace")
     mark_last_session(agent.workspace.root, agent.session_id)
+    if recovered_run:
+        agent.note_recovery(INTERRUPTED_NOTE)
     interrupted = (
         agent.prepare_recovery("conversation resumed") if agent.superagent else 0
     )
@@ -881,6 +948,13 @@ def _restore_session(
             f"[dim]({turns} turn(s), {len(agent.messages)} messages, "
             f"model {agent.llm.model})[/dim]"
         )
+        if recovered_run:
+            console.print(
+                "[yellow]Recovered an interrupted run:[/yellow] the prompt, "
+                "tool calls and results written before the interruption were "
+                "kept. Continue with a new message; the model is told to "
+                "inspect the workspace before repeating an action."
+            )
         if isinstance(origin, str) and origin.strip():
             current = str(agent.workspace.root)
             if os.path.normcase(os.path.normpath(origin)) != os.path.normcase(
@@ -1034,6 +1108,7 @@ def _save_agent_session(agent: Agent, config: Config, *, force: bool = False) ->
         "receipt": agent.last_receipt.as_dict() if agent.last_receipt else None,
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
+    previous_id = agent.session_id
     session_id = save_session(
         agent.messages,
         agent.llm.model,
@@ -1043,6 +1118,14 @@ def _save_agent_session(agent: Agent, config: Config, *, force: bool = False) ->
     )
     agent.session_id = session_id
     mark_last_session(agent.workspace.root, session_id)
+    # The journal only exists to bridge a crash between the live turn and the
+    # next save; once the session is on disk it is redundant.  Keep it when
+    # the save failed, so the partial turn is still recoverable.
+    if load_session_data(session_id) is not None:
+        for stale_id in {previous_id, session_id}:
+            if stale_id:
+                with contextlib.suppress(Exception):
+                    clear_journal(stale_id)
     return session_id
 
 
@@ -1355,6 +1438,32 @@ def _handle_command(command: str, agent: Agent, config: Config, trace_path: Path
             )
     elif command == "/effort" or command.startswith("/effort "):
         _command_effort(command, agent, config)
+    elif command in {"/compact-mode", "/compaction"} or command.startswith(
+        ("/compact-mode ", "/compaction ")
+    ):
+        head = command.split(" ", 1)[0]
+        argument = command[len(head) :].strip().lower()
+        if argument in {"static", "dynamic"}:
+            config.compaction_mode = argument
+            agent.context.set_mode(argument)
+            console.print(
+                f"[green]Context compaction:[/green] [cyan]{argument}[/cyan]\n"
+                f"[dim]{agent.context.describe()}[/dim]\n"
+                "[dim]Applies to this process; set compaction_mode in "
+                ".castorcoder/config.toml to keep it across restarts.[/dim]"
+            )
+        elif argument:
+            console.print(
+                Text(
+                    "Usage: /compact-mode [static|dynamic]",
+                    style="yellow",
+                )
+            )
+        else:
+            console.print(
+                f"Context compaction: [cyan]{agent.context.mode}[/cyan]\n"
+                f"[dim]{agent.context.describe()}[/dim]"
+            )
     elif command == "/compact" or command.startswith("/compact "):
         argument = command[len("/compact") :].strip()
         keep_recent = 4
@@ -1376,7 +1485,7 @@ def _handle_command(command: str, agent: Agent, config: Config, trace_path: Path
         # before the (possibly slow) call instead of looking frozen.
         console.print(
             f"[dim]Compacting {before_messages} messages (~{before:,} tokens, "
-            f"keeping the last {keep_recent})...[/dim]"
+            f"keeping the last {keep_recent}, mode {agent.context.mode})...[/dim]"
         )
         try:
             compressed = agent.context.force_compress(
@@ -1412,6 +1521,7 @@ def _handle_command(command: str, agent: Agent, config: Config, trace_path: Path
             )
     elif command == "/save" or command.startswith("/save "):
         custom_id = command[6:].strip() if command.startswith("/save ") else agent.session_id
+        previous_id = agent.session_id
         metadata = {
             "workspace": str(agent.workspace.root),
             "permission_mode": config.permission_mode,
@@ -1428,6 +1538,11 @@ def _handle_command(command: str, agent: Agent, config: Config, trace_path: Path
         )
         agent.session_id = sid
         mark_last_session(agent.workspace.root, sid)
+        if load_session_data(sid) is not None:
+            for stale_id in {previous_id, sid}:
+                if stale_id:
+                    with contextlib.suppress(Exception):
+                        clear_journal(stale_id)
         console.print(f"[green]Session saved: {sid}[/green]\nResume: castorcoder -r {sid}")
     elif command == "/resume" or command.startswith("/resume "):
         _command_resume(command, agent, config)
@@ -2539,6 +2654,11 @@ _HELP_ROWS = (
     ("/tokens", "Last-turn token usage and estimated cost"),
     ("/cost", "This turn plus the persistent usage ledger"),
     ("/compact [N]", "Summarise history now, keeping the last N messages"),
+    (
+        "/compact-mode [static|dynamic]",
+        "Choose fixed-threshold or adaptive rolling context compaction "
+        "(default: static)",
+    ),
     ("/diff", "Files changed this session"),
     ("/undo", "Restore files changed this session"),
     ("/index", "Build or update the code index (--force rebuilds)"),

@@ -113,6 +113,17 @@ def test_config_validation_rejects_unknown_policy():
         raise AssertionError("invalid policy was accepted")
 
 
+def test_config_validation_accepts_static_and_dynamic_compaction():
+    assert Config(compaction_mode="static").validate() is None
+    assert Config(compaction_mode="dynamic").validate() is None
+    try:
+        Config(compaction_mode="turbo").validate()
+    except ValueError as exc:
+        assert "compaction_mode" in str(exc)
+    else:
+        raise AssertionError("invalid compaction mode was accepted")
+
+
 def test_estimate_tokens_counts_content_and_tool_calls():
     messages = [{
         "role": "assistant",

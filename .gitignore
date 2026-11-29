@@ -26,9 +26,12 @@ build/
 .castorcoder/*.db
 .castorcoder/*.db-wal
 .castorcoder/*.db-shm
+.castorcoder/gate_report.json
 # Evaluation outputs contain machine-specific paths and model transcripts.
 evals/results/
 .castorcoder_history
+# Leftovers from older gate runs that used the system temp directory.
+castorcoder_gate_*/
 .DS_Store
 docs/
 article/

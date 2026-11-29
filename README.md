@@ -14,8 +14,8 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-391%20passed-brightgreen.svg)](#验证与实测)
-[![Coverage](https://img.shields.io/badge/coverage-82%25-brightgreen.svg)](#验证与实测)
+[![Tests](https://img.shields.io/badge/tests-438%20passed-brightgreen.svg)](#验证与实测)
+[![Coverage](https://img.shields.io/badge/coverage-81%25-brightgreen.svg)](#验证与实测)
 [![Version](https://img.shields.io/badge/version-1.3.0-informational.svg)](CHANGELOG.md)
 
 [更新日志](CHANGELOG.md) · [评测数据集](evals/datasets/README.md)
@@ -88,7 +88,7 @@ CastorCoder 是一个运行在终端里的 AI 编程 Agent。它保留 Claude Co
 - **死循环防护**：相同批次重复、同一调用重复、交替重放、连续工具失败都会以明确原因停止。
 - **轮次上限的优雅处理**：达到 `max_rounds` 时，模型会基于已有证据做一次不带工具的最终回答，而不是直接丢弃上下文。
 - **空回复重试**：推理模型把输出预算花在思考上时，可能返回空正文；主循环会丢弃空消息、提示模型简短作答，并以双倍输出上限重试（最多两次），仍为空时给出可见的 `empty_response` 停止原因，而不是静默结束。
-- **上下文三层压缩**：裁剪冗长工具输出、摘要旧轮次、接近上限时硬压缩；`/compact` 可随时手动触发。
+- **双模式上下文压缩**：默认静态模式沿用固定阈值（裁剪工具输出、摘要旧轮次、接近上限时硬压缩）；`/compact-mode dynamic` 可切换为动态模式：按回复预留后的预算水位触发，用供应商返回的真实 Token 校准估算，先按需缩减工具输出，再做“原始任务 + 滚动摘要 + 最近原文尾部”的增量压缩。`/compact` 在两种模式下都可随时手动触发。
 - **轮间结果裁剪**：模型已经读过的旧工具结果会在后续轮次自动缩短，最新一轮保持不变。
 - **只读结果缓存**：相同只读调用在发生写操作前直接复用，减少重复 I/O。
 - **原子文件修改与回滚**：写入使用临时文件原子替换，变更日志支持 `/undo` 恢复本次会话改过的文件。
@@ -155,15 +155,15 @@ CastorCoder 是一个运行在终端里的 AI 编程 Agent。它保留 Claude Co
 
 - **Markdown 流式渲染**：标题、列表、代码围栏和表格按块渲染，而不是把 `##` 和反引号原样打到终端。
 - **推理展示分级**：`brief` 先展示一小段再隐藏，`full` 完整流式展示，`off` 不展示。
-- **会话自动保存与分支回退**：每轮结束自动保存；`castorcoder -c` 续聊本工作区最近会话，`/new` 新建，`/sessions` 列表，`/resume` 方向键选择器；`/tree` 查看轮次树，`/rewind` 回到任意一轮并保留旧分支继续对话。
+- **会话自动保存、崩溃恢复与分支回退**：每轮结束自动保存，运行中另写 journal 检查点，关闭终端后仍可用 `castorcoder -c` 续跑未完成的一轮；`/new` 新建，`/sessions` 列表，`/resume` 方向键选择器；`/tree` 查看轮次树，`/rewind` 回到任意一轮并保留旧分支继续对话。
 - **终端编码兼容**：检测到 GBK/cp936 控制台无法编码绘制字符时，自动切换为 UTF-8 输出。
 
 ### 工程化
 
 - **分层配置**：默认值 < 全局 TOML < 项目 TOML < 环境变量 < 命令行参数。
 - **完整 CLI**：doctor、单次任务、交互模式、会话恢复、Dashboard、门禁、Graph 子命令。
-- **自动化验证**：370 项测试、82% 分支覆盖率；CI 覆盖 3 个操作系统 × 4 个 Python 版本。
-- **本地评测**：脚本化轨迹、35 条查询的检索消融与 k 扫描、时间检索基准（TimelyRAG vs 仅工作树）、记忆召回、真实模型任务，以及固定校验和的 HumanEval / MBPP 适配器。
+- **自动化验证**：414 项测试、分支覆盖率高于 80% CI 门槛；CI 覆盖 3 个操作系统 × 4 个 Python 版本。
+- **工业级评测**：脚本化轨迹、35 条查询的检索消融与 k 扫描、时间检索基准、记忆召回、真实模型任务、SWE-bench 风格 F2P/P2P 仓库修复、Rubric Judge 校准、轨迹/安全硬约束、负向对照、pass@k / pass^k / flake rate、Wilson 区间、配对 bootstrap、JUnit 与可追溯 manifest。
 
 ---
 
@@ -295,6 +295,8 @@ castorcoder -r 20261112_153000_ab12   # 直接恢复指定会话
 ```
 
 会话会在每轮结束后自动保存。恢复时会带回历史消息、模型与任务板，并**完整重放全部对话**：用户与助手消息按 Markdown 渲染，工具调用以紧凑回执显示，不再只显示最近 4 条截断消息。`/transcript [N]` 可随时再次重放，或只查看最近 N 轮。不同工作区的会话互相隔离，`castorcoder -c` 不会串到别的项目。
+
+关闭终端或进程被杀死时，正在执行的一轮也不会丢：运行期间 Agent 会把消息原子地写入同名 `.journal.json` 检查点（用户提问、已发出的工具调用、已返回的工具结果）。下次 `castorcoder -c` 会优先恢复这份检查点；没有拿到结果的工具调用会被补上明确的“已中断”结果，避免下一轮请求因消息结构不合法而失败。模型会收到一次恢复提示，要求先检查工作区再继续。会话正常保存后检查点被清除；`/sessions` 与驾驶舱会把这类会话标记为“中断可恢复”。
 
 ### 会话回退与分支
 
@@ -500,7 +502,7 @@ castorcoder [选项] [子命令]
 | 子命令 | 说明 |
 |---|---|
 | `castorcoder dashboard [--port 7777] [--host 127.0.0.1] [-w PATH] [--open]` | 启动本地开发者驾驶舱 |
-| `castorcoder gate [-w PATH] [--report PATH] [--skip-tier2]` | 运行发布门禁：单元测试 + 离线回归套件 |
+| `castorcoder gate [-w PATH] [--report PATH] [--skip-tier2] [--skip-tier3] [--live] [--baseline PATH]` | 运行分层发布门禁：单元测试 + 离线回归 + 质量/安全 + 可选真实模型基线比较 |
 | `castorcoder graph fix -p "..." [-w PATH] [-m MODEL]` | 运行确定性的修复工作流 |
 | `castorcoder graph review -p "..."` | 运行确定性代码审查工作流 |
 
@@ -508,9 +510,20 @@ castorcoder [选项] [子命令]
 
 ```bash
 castorcoder-eval --suite evals/suites/offline.toml --verbose
+castorcoder-eval --suite evals/suites/quality.toml --verbose
 castorcoder-eval --suite evals/suites/retrieval_repo.toml --verbose
 castorcoder-eval --suite evals/suites/retrieval_temporal.toml --verbose
+
+# 报告、JUnit、复现清单、基线比较与确定性分片
+castorcoder-eval --suite evals/suites/quality.toml \
+  --junit .tmp/junit.xml --artifacts .tmp/artifacts --shard 1/2
+castorcoder-eval --suite evals/suites/engineering.toml --live \
+  --baseline evals/results/engineering_baseline.json --fail-on-regression
 ```
+
+评测系统提供 pass@1 / pass@k / pass^k、Wilson 区间、配对 bootstrap、flake rate、
+轨迹硬约束、SWE-bench 风格 FAIL_TO_PASS/PASS_TO_PASS、Rubric Judge 校准与负向对照。
+详见 [docs/EVALS.md](docs/EVALS.md)。
 
 ### 退出码
 
@@ -542,7 +555,8 @@ castorcoder-eval --suite evals/suites/retrieval_temporal.toml --verbose
 | `/rounds [N]` | 查看或修改每轮工具调用上限（默认 200，最高 2000） |
 | `/tokens` | 上一轮 Token 用量与费用估算 |
 | `/cost` | 本轮与持久化用量账本的汇总 |
-| `/compact [N]` | 立即压缩上下文，保留最近 N 条消息 |
+| `/compact [N]` | 立即按当前模式压缩上下文，保留最近 N 条消息 |
+| `/compact-mode [static / dynamic]` | 查看或切换上下文压缩策略；默认 `static`，`dynamic` 使用预算水位与滚动摘要 |
 | `/diff` | 当前 Agent 实例改动的文件 |
 | `/undo` | 恢复本次会话修改过的文件 |
 | `/index [--force]` | 构建或更新代码索引，`--force` 全量重建 |
@@ -698,6 +712,8 @@ risk = "read"
 | `reasoning_chars` | `CASTORCODER_REASONING_CHARS` | `220` | `brief` 展示字符数 |
 | `reasoning_effort` | `CASTORCODER_REASONING_EFFORT` | `auto` | 思考强度 |
 | `auto_save` | `CASTORCODER_AUTO_SAVE` | `true` | 每轮自动保存 |
+| `session_journal` | `CASTORCODER_SESSION_JOURNAL` | `true` | 运行中写崩溃恢复检查点，关闭终端后可续跑 |
+| `compaction_mode` | `CASTORCODER_COMPACTION_MODE` | `static` | 上下文压缩策略：`static` 或 `dynamic` |
 | `trim_tool_outputs` | `CASTORCODER_TRIM_TOOL_OUTPUTS` | `true` | 轮间裁剪旧结果 |
 | `trim_long_chars` | `CASTORCODER_TRIM_LONG_CHARS` | `4000` | 触发裁剪的长度 |
 | `max_consecutive_failures` | `CASTORCODER_MAX_CONSECUTIVE_FAILURES` | `6` | 连续失败停止阈值 |
@@ -973,9 +989,9 @@ castorcoder dashboard --port 7777 --open
 
 - **追踪瀑布流**：每次运行的事件时间线、轮次/工具耗时、Token 总量、失败数与停止原因；原始事件载荷折叠展示。
 - **追踪列表**：开始时间、总耗时、事件数、Token、工具调用/失败数、停止原因。
-- **Token 用量**：按运行统计的条形图与最近运行账本。
+- **Token 用量**：总览卡片、按运行统计的条形图与最近运行账本，分别显示输入/输出 Token；账本为空或缺少 Token 字段时自动回退到追踪文件中的 `llm.completed` 用量，不会显示为空白。
 - **记忆库**：按类目和关键词过滤，查看置信度、来源与时间。
-- **会话列表**：当前工作区的历史会话。
+- **会话列表**：当前工作区的历史会话，显示每轮 Token 入/出、模型与“已保存/中断可恢复”状态。
 - **发布门禁**：最近一次门禁结论与分层结果。
 - **深链**：支持 `#traces`、`#memory`、`#usage`、`?trace=<run>`，可以把一次调查直接分享成链接。
 
@@ -983,12 +999,12 @@ JSON 接口：
 
 | 路径 | 内容 |
 |---|---|
-| `/api/status` | 工作区、模型、会话、追踪与账本摘要 |
+| `/api/status` | 工作区、模型、会话、追踪、Token 与账本摘要（账本为空时回退到追踪） |
 | `/api/traces` | 追踪列表 |
 | `/api/traces/<run>` | 单次运行的完整事件 |
 | `/api/memories` | 记忆列表 |
-| `/api/sessions` | 会话列表 |
-| `/api/usage` | 用量账本聚合 |
+| `/api/sessions` | 会话列表（含 Token 与中断状态） |
+| `/api/usage` | 用量聚合；账本为空时回退到追踪文件 |
 | `/api/gate` | 最近一次门禁报告 |
 
 ---
@@ -1023,8 +1039,12 @@ castorcoder gate
 |---|---|---|
 | Tier 1 | 全量单元测试 | 门禁关闭 |
 | Tier 2 | 离线回归评测套件（8 个任务） | 门禁关闭 |
+| Tier 3 | 质量/安全套件：轨迹契约、路径越界、泄密负向对照 | 门禁关闭；高/严重安全失败必阻断 |
+| Tier 4 | 可选真实模型工程基准 + baseline 比较 | 门禁关闭 |
 
-结果写入 `.castorcoder/gate_report.json`，退出码为 0（可发布）或 1（阻止发布）。仅想跑单元测试时可以加 `--skip-tier2`。
+结果写入 `.castorcoder/gate_report.json`，退出码为 0（可发布）或 1（阻止发布）。
+`--skip-tier2` / `--skip-tier3` 用于本地快速迭代；`--live --baseline <report.json>`
+启用真实模型层并做带统计区间的回归比较。
 
 ### 轮次审计
 
@@ -1190,12 +1210,12 @@ flowchart LR
 | `agent.py` | 主循环、停止条件、结果裁剪、只读缓存、记忆注入与沉淀 |
 | `executor.py` | 参数校验、权限应用、并发分组、超时、脱敏与输出限长 |
 | `tools/` | 文件、Shell、编辑、搜索、网页、Git、任务、Skills、子 Agent、记忆工具 |
-| `context.py` | 三层上下文压缩 |
+| `context.py` | 静态三层压缩与动态预算/滚动摘要压缩 |
 | `trim.py` | 轮间旧结果裁剪 |
 | `llm.py` | OpenAI 兼容与 LiteLLM 适配、流式解析、可选参数降级 |
 | `reasoning.py` | 中性思考级别与供应商参数翻译 |
 | `workspace.py` | 工作区根目录与路径安全 |
-| `session.py` | 原子会话保存、加载与旧格式迁移 |
+| `session.py` | 原子会话保存、加载、旧格式迁移与运行中崩溃恢复 journal |
 | `harness/` | SuperAgent 工单板、书面规则与 mandate、范围执行、worktree 派工、后台任务、outbox、审计账本、健康检查与恢复协议 |
 | `memory/` | 五层记忆存储、双时态检索、写入、巩固、门控与 Markdown 镜像 |
 | `evolution/` | 运行信号、反思、门禁、增量 Playbook、反馈归因、快照回滚与 SKILL 草案 |
@@ -1216,12 +1236,12 @@ flowchart LR
 
 ## 验证与实测
 
-### 当前工程验证（2026-11-16）
+### 当前工程验证（2026-11-29）
 
 | 检查项 | 结果 |
 |---|---|
-| 自动化测试 | **391 passed** |
-| 分支覆盖率 | **82%**（CI 门槛 80%） |
+| 自动化测试 | **438 passed** |
+| 分支覆盖率 | **81%**（CI 门槛 80%） |
 | 静态检查 | `ruff check` 通过 |
 | 编译检查 | `compileall` 通过 |
 | 时间检索基准 | 两版本文档上 Recall@5：TimelyRAG **100%**、仅工作树基线 **50%** |

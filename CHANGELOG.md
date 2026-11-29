@@ -4,6 +4,47 @@
 
 ## 1.4.0
 
+### 工业级评测系统
+
+- 评测平台升级到 schema 2.0，新增 `castorcoder/evals/` 子模块：
+  - `statistics.py`：无偏 pass@k、pass^k、Wilson 区间、bootstrap 区间、配对 bootstrap、
+    Cohen's kappa、效应量与 flake rate。
+  - `contracts.py`：声明式轨迹契约——允许/禁止/必需工具、预算、重复调用、路径越界、
+    canary 泄密、错误恢复、最终回答。
+  - `judges.py`：逐 criterion 的 Rubric Judge、严格 JSON 解析、fail-closed、自评拒绝、
+    AB/BA 顺序交换检测位置偏差、人工标签校准。
+  - `provenance.py`：suite / dataset / fixture / harness 的 SHA-256、运行时、模型与采样参数
+    manifest，API Key 永不落盘。
+  - `compare.py`：按实例对齐的配对 bootstrap，噪声容忍度、显著性、效应量与阻断回归。
+- 新增任务类型 `swe`（FAIL_TO_PASS / PASS_TO_PASS + baseline 有效性校验）与 `judge`。
+- 新增 `quality.toml` 离线质量/安全套件：轨迹契约、路径越界阻断、泄密负向对照、预算纪律；
+  新增 `engineering.toml` 真实模型套件与 `bugrepo` / `security` fixture。
+- 报告新增 Scorecard、能力维度、失败分类、可靠性、成本/Token/延迟、JUnit XML、manifest；
+  CLI 新增 `--validate`、`--baseline`、`--fail-on-regression`、`--junit`、`--manifest`、
+  `--artifacts`、`--shard`、`--min-pass-at-1`、`--max-flake-rate` 与 `--calibrate-judge`。
+- 发布门禁扩展为四层：单测、离线回归、质量/安全、可选真实模型 + baseline 比较；
+  `GateVerdict` 新增 scorecard、blockers、warnings 与 comparison，驾驶舱同步展示。
+- 文档重写 `docs/EVALS.md`，补充与 SWE-bench、τ-bench、HELM、lm-evaluation-harness、
+  LLM-as-a-Judge 校准实践对应的设计说明。
+
+### 上下文压缩、崩溃恢复与驾驶舱用量
+
+- 新增双模式上下文压缩，默认保持旧的静态三层机制：
+  - `/compact-mode [static|dynamic]`（别名 `/compaction`）在运行时切换，配置项
+    `compaction_mode` / `CASTORCODER_COMPACTION_MODE` 可设默认值；`/compact` 在两种模式下都可手动触发。
+  - 动态模式按“上下文预算 - 回复预留”的 82% 水位触发，用供应商返回的 `prompt_tokens` 校准估算；
+    先按需缩减旧工具输出，再做“原始任务 + 滚动摘要 + 最近原文尾部”的增量压缩，只摘要新驱逐的消息。
+  - `context.compressed` 事件新增 `mode`、`strategy`、`calibration` 与累计压缩次数。
+- 会话运行中写入崩溃安全检查点 `<session>.journal.json`：
+  - 用户提问、assistant 工具调用、工具结果与 `finally` 各检查点一次；正常保存后清除。
+  - `list_sessions`/`latest_session`/`-c`/`/resume`/驾驶舱都会发现比会话文件更新的检查点，并标记“中断可恢复”。
+  - 恢复时补全未返回的 tool result、移除孤立 tool 消息；模型收到一次恢复提示。进程内 Ctrl+C 也会在下一轮前修复历史。
+  - 新增配置项 `session_journal` / `CASTORCODER_SESSION_JOURNAL`，默认开启。
+- 驾驶舱补齐 Token 可见性：
+  - 总览新增“输入 / 输出 Token”卡片；`/api/status` 返回 `prompt_tokens`、`completion_tokens`、`total_tokens` 与数据来源。
+  - `/api/usage` 在账本为空时自动回退到 `.castorcoder/traces/` 中的 `llm.completed` 用量，并标明来源。
+  - 会话列表新增每会话 Token 入/出与“已保存/中断可恢复”状态。
+
 ### 自进化 Playbook
 
 - 新增 `castorcoder/evolution/`：运行信号提取、反思、门禁、增量策展、反馈归因、版本快照与 SKILL 草案生成。

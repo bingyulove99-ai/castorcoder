@@ -106,6 +106,8 @@ class Config:
     reasoning_chars: int = 220
     reasoning_effort: str = "auto"
     auto_save: bool = True
+    session_journal: bool = True
+    compaction_mode: str = "static"
     trim_tool_outputs: bool = True
     trim_long_chars: int = 4_000
     max_consecutive_failures: int = 6
@@ -269,6 +271,7 @@ class Config:
             ("auto_remember", "CASTORCODER_AUTO_REMEMBER"),
             ("evolution", "CASTORCODER_EVOLUTION"),
             ("auto_save", "CASTORCODER_AUTO_SAVE"),
+            ("session_journal", "CASTORCODER_SESSION_JOURNAL"),
             ("trim_tool_outputs", "CASTORCODER_TRIM_TOOL_OUTPUTS"),
             ("web_tools", "CASTORCODER_WEB_TOOLS"),
             ("ask_user", "CASTORCODER_ASK_USER"),
@@ -288,6 +291,10 @@ class Config:
                 "CASTORCODER_EVOLUTION_BUDGET_CHARS",
                 default=str(config.evolution_budget_chars),
             )
+        )
+        config.compaction_mode = (
+            _env("CASTORCODER_COMPACTION_MODE", default=config.compaction_mode)
+            or config.compaction_mode
         )
         config.reasoning_mode = (
             _env("CASTORCODER_REASONING", default=config.reasoning_mode)
@@ -385,6 +392,8 @@ class Config:
             raise ValueError("max_cost_usd must be positive")
         if self.reasoning_mode not in {"brief", "full", "off"}:
             raise ValueError("reasoning_mode must be brief, full, or off")
+        if self.compaction_mode not in {"static", "dynamic"}:
+            raise ValueError("compaction_mode must be static or dynamic")
         if self.reasoning_chars < 0:
             raise ValueError("reasoning_chars must not be negative")
         effort = canonical_effort(self.reasoning_effort)

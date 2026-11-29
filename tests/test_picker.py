@@ -60,6 +60,13 @@ def test_session_lines_show_number_turns_and_preview():
     assert "CastorCoder" in text
 
 
+def test_session_lines_mark_an_interrupted_checkpoint():
+    sessions = _sessions()
+    sessions[0]["interrupted"] = True
+    text = "".join(row[1] for row in session_lines(sessions, width=100))
+    assert "interrupted" in text
+
+
 def test_pick_session_needs_sessions_and_a_terminal(monkeypatch):
     assert pick_session([]) is None
     monkeypatch.setattr(picker.sys, "stdin", types.SimpleNamespace(isatty=lambda: False))
